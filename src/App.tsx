@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { Suspense, lazy, useEffect, useState } from 'react';
 import { AlertCircle, CheckCircle2, Info, Lock, LogIn, Megaphone, UserPlus, X } from 'lucide-react';
 import { AppShell } from './components/AppShell';
 import { Overlays, type SupportTab } from './components/Overlays';
@@ -8,22 +8,60 @@ import {
   ViewAsUserBanner,
 } from './components/UserSystemGuards';
 import { FarmProvider, useFarm } from './context/FarmContext';
-import { AdminPanelScreen } from './screens/AdminPanelScreen';
-import { BuyHenScreen } from './screens/BuyHenScreen';
-import { BuyHensQuantityScreen } from './screens/BuyHensQuantityScreen';
-import { DepositScreen } from './screens/DepositScreen';
-import { EggSellMarketScreen } from './screens/EggSellMarketScreen';
 import { HomeDashboard } from './screens/HomeDashboard';
-import { LoginScreen } from './screens/LoginScreen';
-import { MyAccountScreen } from './screens/MyAccountScreen';
-import { MyFarmScreen } from './screens/MyFarmScreen';
-import { OnboardingScreen } from './screens/OnboardingScreen';
-import { SignUpScreen } from './screens/SignUpScreen';
 import { SplashScreen } from './screens/SplashScreen';
-import { TeamRewardsScreen } from './screens/TeamRewardsScreen';
-import { TransactionsScreen } from './screens/TransactionsScreen';
-import { WithdrawScreen } from './screens/WithdrawScreen';
 import type { HenBreed, ScreenId } from './types/farm';
+
+const AdminPanelScreen = lazy(() =>
+  import('./screens/AdminPanelScreen').then((m) => ({ default: m.AdminPanelScreen }))
+);
+const BuyHenScreen = lazy(() =>
+  import('./screens/BuyHenScreen').then((m) => ({ default: m.BuyHenScreen }))
+);
+const BuyHensQuantityScreen = lazy(() =>
+  import('./screens/BuyHensQuantityScreen').then((m) => ({ default: m.BuyHensQuantityScreen }))
+);
+const DepositScreen = lazy(() =>
+  import('./screens/DepositScreen').then((m) => ({ default: m.DepositScreen }))
+);
+const EggSellMarketScreen = lazy(() =>
+  import('./screens/EggSellMarketScreen').then((m) => ({ default: m.EggSellMarketScreen }))
+);
+const LoginScreen = lazy(() =>
+  import('./screens/LoginScreen').then((m) => ({ default: m.LoginScreen }))
+);
+const MyAccountScreen = lazy(() =>
+  import('./screens/MyAccountScreen').then((m) => ({ default: m.MyAccountScreen }))
+);
+const MyFarmScreen = lazy(() =>
+  import('./screens/MyFarmScreen').then((m) => ({ default: m.MyFarmScreen }))
+);
+const OnboardingScreen = lazy(() =>
+  import('./screens/OnboardingScreen').then((m) => ({ default: m.OnboardingScreen }))
+);
+const SignUpScreen = lazy(() =>
+  import('./screens/SignUpScreen').then((m) => ({ default: m.SignUpScreen }))
+);
+const TeamRewardsScreen = lazy(() =>
+  import('./screens/TeamRewardsScreen').then((m) => ({ default: m.TeamRewardsScreen }))
+);
+const TransactionsScreen = lazy(() =>
+  import('./screens/TransactionsScreen').then((m) => ({ default: m.TransactionsScreen }))
+);
+const WithdrawScreen = lazy(() =>
+  import('./screens/WithdrawScreen').then((m) => ({ default: m.WithdrawScreen }))
+);
+
+function RouteLoadingFallback() {
+  return (
+    <div className="min-h-[60vh] flex flex-col items-center justify-center gap-3 p-6">
+      <div className="w-10 h-10 rounded-full border-4 border-[#ffd9e2] border-t-[#c21869] animate-spin" />
+      <p className="font-brand text-xs font-bold tracking-wide text-[#790033]/70">
+        Loading EggBazaar...
+      </p>
+    </div>
+  );
+}
 
 function GlobalToast() {
   const { toast, dismissToast } = useFarm();
@@ -135,7 +173,9 @@ function PinkCoopRouter() {
   if (authStage === 'onboarding') {
     return (
       <>
-        <OnboardingScreen />
+        <Suspense fallback={<RouteLoadingFallback />}>
+          <OnboardingScreen />
+        </Suspense>
         <GlobalToast />
       </>
     );
@@ -144,7 +184,9 @@ function PinkCoopRouter() {
   if (authStage === 'login') {
     return (
       <>
-        <LoginScreen />
+        <Suspense fallback={<RouteLoadingFallback />}>
+          <LoginScreen />
+        </Suspense>
         <GlobalToast />
       </>
     );
@@ -153,7 +195,9 @@ function PinkCoopRouter() {
   if (authStage === 'signup') {
     return (
       <>
-        <SignUpScreen />
+        <Suspense fallback={<RouteLoadingFallback />}>
+          <SignUpScreen />
+        </Suspense>
         <GlobalToast />
       </>
     );
@@ -162,7 +206,9 @@ function PinkCoopRouter() {
   if (screen === 'admin' && isAdmin) {
     return (
       <>
-        <AdminPanelScreen onNavigate={navigate} />
+        <Suspense fallback={<RouteLoadingFallback />}>
+          <AdminPanelScreen onNavigate={navigate} />
+        </Suspense>
         <GlobalToast />
       </>
     );
@@ -198,48 +244,50 @@ function PinkCoopRouter() {
             </div>
           </div>
         )}
-        {screen === 'home' && (
-          <HomeDashboard
-            onNavigate={navigate}
-            onOpenSupport={(tab) => setQuickSupportTab(tab)}
-          />
-        )}
-        {screen === 'buy-hen' && (
-          <BuyHenScreen
-            onNavigate={navigate}
-            onSelectBreed={(breed) => {
-              setSelectedBreed(breed);
-              navigate('buy-hen-qty');
-            }}
-          />
-        )}
-        {screen === 'buy-hen-qty' && (
-          <BuyHensQuantityScreen
-            onNavigate={navigate}
-            breed={selectedBreed}
-            onSelectBreed={setSelectedBreed}
-          />
-        )}
-        {screen === 'my-farm' && (
-          <MyFarmScreen
-            onNavigate={navigate}
-            onSelectBreedToBuy={(breed) => {
-              setSelectedBreed(breed);
-              navigate('buy-hen-qty');
-            }}
-          />
-        )}
-        {screen === 'sell-eggs' && <EggSellMarketScreen onNavigate={navigate} />}
-        {screen === 'team-rewards' && <TeamRewardsScreen onNavigate={navigate} />}
-        {screen === 'transactions' && <TransactionsScreen onNavigate={navigate} />}
-        {screen === 'deposit' && <DepositScreen onNavigate={navigate} />}
-        {screen === 'withdraw' && <WithdrawScreen onNavigate={navigate} />}
-        {screen === 'my-account' && isAuthenticated && (
-          <MyAccountScreen
-            onNavigate={navigate}
-            onOpenSupport={(tab) => setQuickSupportTab(tab)}
-          />
-        )}
+        <Suspense fallback={<RouteLoadingFallback />}>
+          {screen === 'home' && (
+            <HomeDashboard
+              onNavigate={navigate}
+              onOpenSupport={(tab) => setQuickSupportTab(tab)}
+            />
+          )}
+          {screen === 'buy-hen' && (
+            <BuyHenScreen
+              onNavigate={navigate}
+              onSelectBreed={(breed) => {
+                setSelectedBreed(breed);
+                navigate('buy-hen-qty');
+              }}
+            />
+          )}
+          {screen === 'buy-hen-qty' && (
+            <BuyHensQuantityScreen
+              onNavigate={navigate}
+              breed={selectedBreed}
+              onSelectBreed={setSelectedBreed}
+            />
+          )}
+          {screen === 'my-farm' && (
+            <MyFarmScreen
+              onNavigate={navigate}
+              onSelectBreedToBuy={(breed) => {
+                setSelectedBreed(breed);
+                navigate('buy-hen-qty');
+              }}
+            />
+          )}
+          {screen === 'sell-eggs' && <EggSellMarketScreen onNavigate={navigate} />}
+          {screen === 'team-rewards' && <TeamRewardsScreen onNavigate={navigate} />}
+          {screen === 'transactions' && <TransactionsScreen onNavigate={navigate} />}
+          {screen === 'deposit' && <DepositScreen onNavigate={navigate} />}
+          {screen === 'withdraw' && <WithdrawScreen onNavigate={navigate} />}
+          {screen === 'my-account' && isAuthenticated && (
+            <MyAccountScreen
+              onNavigate={navigate}
+              onOpenSupport={(tab) => setQuickSupportTab(tab)}
+            />
+          )}
+        </Suspense>
 
         {/* Triggered directly from Home Dashboard Support & Community cards */}
         {quickSupportTab && (

@@ -39,6 +39,7 @@ export function AssetImg({
     <img
       src={src}
       alt={alt}
+      decoding="async"
       referrerPolicy="no-referrer"
       onError={() => setFailed(true)}
       className={`object-cover ${zoom ? 'scale-[1.22]' : ''} ${className}`}

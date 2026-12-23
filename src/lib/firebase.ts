@@ -1,8 +1,5 @@
 import { initializeApp, getApps, getApp } from 'firebase/app';
-import { getAuth, type User } from 'firebase/auth';
-import { getDatabase } from 'firebase/database';
 import { doc, getDocFromServer, getFirestore } from 'firebase/firestore';
-import { getStorage } from 'firebase/storage';
 
 // Firebase configuration provided by the project owner (eggbazar-4bf04)
 export const firebaseConfig = {
@@ -16,10 +13,7 @@ export const firebaseConfig = {
 };
 
 export const app = getApps().length > 0 ? getApp() : initializeApp(firebaseConfig);
-export const auth = getAuth(app);
 export const db = getFirestore(app);
-export const rtdb = getDatabase(app);
-export const storage = getStorage(app);
 
 export enum OperationType {
   CREATE = 'create',
@@ -52,22 +46,17 @@ function buildErrorInfo(
   operationType: OperationType,
   path: string | null
 ): FirestoreErrorInfo {
-  const user: User | null = auth.currentUser;
   return {
     error: error instanceof Error ? error.message : String(error),
     operationType,
     path,
     authInfo: {
-      userId: user?.uid ?? null,
-      email: user?.email ?? null,
-      emailVerified: user?.emailVerified ?? null,
-      isAnonymous: user?.isAnonymous ?? null,
-      tenantId: user?.tenantId ?? null,
-      providerInfo:
-        user?.providerData?.map((provider) => ({
-          providerId: provider.providerId,
-          email: provider.email,
-        })) ?? [],
+      userId: null,
+      email: null,
+      emailVerified: null,
+      isAnonymous: null,
+      tenantId: null,
+      providerInfo: [],
     },
   };
 }

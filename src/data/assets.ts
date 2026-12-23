@@ -1,3 +1,9 @@
+import heroBannerImg from '../assets/images/hero_farm_banner_1797888308509.jpg';
+import henImg from '../assets/images/icon_3d_hen_1797888307837.jpg';
+import eggBasketImg from '../assets/images/icon_3d_egg_basket_1797888307423.jpg';
+import farmHouseImg from '../assets/images/icon_3d_farm_house_1797888308004.jpg';
+import coinsEggsImg from '../assets/images/icon_3d_coins_eggs_1797888308224.jpg';
+import giftBoxImg from '../assets/images/icon_3d_gift_box_1797888308861.jpg';
 import type { DepositAccountConfig, FarmState, PayoutProvider } from '../types/farm';
 
 export const PAYOUT_PROVIDERS: {
@@ -73,12 +79,12 @@ export const DEPOSIT_ACCOUNTS: DepositAccountConfig[] = [
 ];
 
 export const ASSETS = {
-  heroBanner: '/src/assets/images/hero_farm_banner_1797888308509.jpg',
-  hen: '/src/assets/images/icon_3d_hen_1797888307837.jpg',
-  eggBasket: '/src/assets/images/icon_3d_egg_basket_1797888307423.jpg',
-  farmHouse: '/src/assets/images/icon_3d_farm_house_1797888308004.jpg',
-  coinsEggs: '/src/assets/images/icon_3d_coins_eggs_1797888308224.jpg',
-  giftBox: '/src/assets/images/icon_3d_gift_box_1797888308861.jpg',
+  heroBanner: heroBannerImg,
+  hen: henImg,
+  eggBasket: eggBasketImg,
+  farmHouse: farmHouseImg,
+  coinsEggs: coinsEggsImg,
+  giftBox: giftBoxImg,
 } as const;
 
 export const HEN_UNIT_PRICE = 700;

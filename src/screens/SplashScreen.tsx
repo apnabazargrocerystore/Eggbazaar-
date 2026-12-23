@@ -10,21 +10,21 @@ export function SplashScreen() {
 
   useEffect(() => {
     const start = performance.now();
-    const duration = 2500;
+    const duration = 550;
     let frameId = 0;
     let doneTimer = 0;
 
     const tick = (now: number) => {
       const elapsed = now - start;
       const eased = 1 - Math.pow(1 - Math.min(1, elapsed / duration), 2.1);
-      const pct = Math.min(100, Math.round(6 + eased * 94));
+      const pct = Math.min(100, Math.round(18 + eased * 82));
       setProgress(pct);
       if (elapsed < duration) {
         frameId = window.requestAnimationFrame(tick);
       } else {
         doneTimer = window.setTimeout(() => {
           finishSplash();
-        }, 220);
+        }, 100);
       }
     };
 
