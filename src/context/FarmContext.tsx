@@ -1,0 +1,4632 @@
+import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
+import { doc, onSnapshot, setDoc } from 'firebase/firestore';
+import {
+  OperationType,
+  db,
+  logFirestoreSyncError,
+  stripUndefinedDeep,
+  testFirestoreConnection,
+} from '../lib/firebase';
+import {
+  DESI_EGG_MARKET_RATE,
+  DESI_HEN_UNIT_PRICE,
+  EGG_MARKET_RATE,
+  HEN_UNIT_PRICE,
+  INITIAL_FARM_STATE,
+  PAYOUT_PROVIDERS,
+  PRICING_VERSION,
+  formatNowTimestamp,
+  formatRupees,
+  formatTodayLabel,
+} from '../data/assets';
+import type {
+  AccountPreferences,
+  AdminAccount,
+  AdminLiveAlert,
+  AdminRole,
+  AdminSettings,
+  AnnouncementItem,
+  AuditLogEntry,
+  AuthStage,
+  DepositAccountConfig,
+  DepositRequest,
+  FarmNotification,
+  FarmState,
+  FarmTransaction,
+  HenBreed,
+  HenCatalogItem,
+  HenPlan,
+  LedgerEntry,
+  LocalAccount,
+  PaymentMethodId,
+  PayoutAccount,
+  PayoutProvider,
+  ReferralLevelConfig,
+  SupportTicket,
+  TicketStatus,
+  WithdrawalRequest,
+} from '../types/farm';
+
+const STORAGE_KEY = 'pinkcoop_farm_state_v1';
+const ACCOUNTS_KEY = 'pinkcoop_accounts_v1';
+const SESSION_KEY = 'pinkcoop_session_v1';
+const ONBOARDED_KEY = 'pinkcoop_onboarded_v1';
+const BLOCKED_SIGNUPS_KEY = 'pinkcoop_blocked_signups_v1';
+const SYNC_CHANNEL_NAME = 'eggbazaar-realtime-sync';
+
+export interface BuyHenReceipt {
+  refId: string;
+  planName: string;
+  breed: HenBreed;
+  breedLabel: string;
+  quantity: number;
+  unitPrice: number;
+  eggRate: number;
+  totalCost: number;
+  dailyEggs: number;
+  durationDays: number;
+  totalExpectedEggs: number;
+  estimatedTotalValue: number;
+  methodLabel: string;
+  newTotalHens: number;
+  remainingWalletBalance: number;
+  timestamp: string;
+}
+
+export interface SellEggsReceipt {
+  refId: string;
+  breed: HenBreed;
+  breedLabel: string;
+  eggsSold: number;
+  eggRate: number;
+  payout: number;
+  destinationType: 'wallet' | 'external';
+  destinationTitle: string;
+  destinationDetail: string;
+  payoutStatus: 'Instant Credit' | 'Pending Admin Approval';
+  remainingTotalEggs: number;
+  newWalletBalance: number;
+  timestamp: string;
+}
+
+interface PurchaseResult {
+  ok: boolean;
+  message: string;
+  receipt?: BuyHenReceipt;
+}
+
+interface SellResult {
+  ok: boolean;
+  message: string;
+  payout?: number;
+  receipt?: SellEggsReceipt;
+}
+
+interface AuthResult {
+  ok: boolean;
+  message: string;
+}
+
+interface SignUpPayload {
+  displayName: string;
+  username: string;
+  email: string;
+  phone: string;
+  password: string;
+  referralCode?: string;
+}
+
+interface AddPayoutInput {
+  provider: PayoutProvider;
+  accountTitle: string;
+  accountNumber: string;
+  bankName?: string;
+}
+
+interface AddPayoutResult {
+  ok: boolean;
+  message: string;
+  account?: PayoutAccount;
+}
+
+interface FarmContextValue {
+  state: FarmState;
+  authStage: AuthStage;
+  hasCompletedOnboarding: boolean;
+  isAuthenticated: boolean;
+  isAdmin: boolean;
+  adminRedirectPending: boolean;
+  clearAdminRedirect: () => void;
+  authPrompt: { open: boolean; actionLabel: string } | null;
+  openAuthPrompt: (actionLabel?: string) => void;
+  closeAuthPrompt: () => void;
+  setAuthStage: (stage: AuthStage) => void;
+  finishSplash: () => void;
+  completeOnboarding: (nextStage?: 'login' | 'signup') => void;
+  replayIntro: () => void;
+  login: (identifier: string, password: string) => AuthResult;
+  signUp: (payload: SignUpPayload) => AuthResult;
+  isUsernameTaken: (username: string) => boolean;
+  logout: () => void;
+  totalActiveHens: number;
+  farmiHensCount: number;
+  desiHensCount: number;
+  farmiDailyEggs: number;
+  desiDailyEggs: number;
+  farmiDailyEggValue: number;
+  desiDailyEggValue: number;
+  dailyEggValueTotal: number;
+  dailyEggsTotal: number;
+  totalEggsBalance: number;
+  farmiEggsBalance: number;
+  desiEggsBalance: number;
+  totalEggsCollected: number;
+  totalHenInvestment: number;
+  totalProfitEggs: number;
+  totalApprovedDeposits: number;
+  pendingDepositAmount: number;
+  hasApprovedDeposit: boolean;
+  unreadCount: number;
+  unreadAdminAlerts: number;
+  coopCyclePercent: number;
+  toast: { id: number; message: string; tone: 'success' | 'info' | 'error' } | null;
+  showToast: (message: string, tone?: 'success' | 'info' | 'error') => void;
+  dismissToast: () => void;
+  buyHens: (quantity: number, method?: PaymentMethodId, breed?: HenBreed) => PurchaseResult;
+  buyBothHens: (farmiQty: number, desiQty: number) => PurchaseResult;
+  sellEggs: (quantity: number, payoutDestinationId?: string, breed?: HenBreed) => SellResult;
+  addPayoutAccount: (input: AddPayoutInput) => AddPayoutResult;
+  deletePayoutAccount: (id: string) => void;
+  submitDepositRequest: (input: {
+    amount: number;
+    provider: string;
+    tid: string;
+    senderName?: string;
+    senderNumber?: string;
+    receivingAccount?: string;
+  }) => PurchaseResult;
+  approveDepositRequest: (id: string) => void;
+  rejectDepositRequest: (id: string) => void;
+  submitWithdrawalRequest: (input: {
+    amount: number;
+    provider: PayoutProvider;
+    accountTitle: string;
+    accountNumber: string;
+    bankName?: string;
+    saveAccount?: boolean;
+  }) => PurchaseResult;
+  approveWithdrawalRequest: (id: string) => void;
+  rejectWithdrawalRequest: (id: string) => void;
+  collectPendingEggs: () => void;
+  claimReferralRewards: (kind?: 'eggs' | 'farmi' | 'desi' | 'all') => PurchaseResult;
+  requestWithdrawal: (amount: number, methodLabel: string) => PurchaseResult;
+  topUpWallet: (amount: number) => void;
+  markAllNotificationsRead: () => void;
+  markNotificationRead: (id: string) => void;
+  markAllAdminAlertsRead: () => void;
+  markAdminAlertRead: (id: string) => void;
+  updateProfile: (input: {
+    displayName: string;
+    email?: string;
+    phone?: string;
+    bio?: string;
+  }) => AuthResult;
+  changePassword: (input: {
+    currentPassword: string;
+    newPassword: string;
+    confirmPassword: string;
+  }) => AuthResult;
+  updatePreferences: (patch: Partial<AccountPreferences>) => void;
+  updateMarketPricing: (input: {
+    henUnitPrice: number;
+    eggRate: number;
+    desiHenUnitPrice?: number;
+    desiEggRate?: number;
+    referralBonusEggs: number;
+  }) => AuthResult;
+  updateDepositAccount: (account: DepositAccountConfig) => AuthResult;
+  addDepositAccount: (account: Omit<DepositAccountConfig, 'id'>) => AuthResult;
+  deleteDepositAccount: (id: string) => void;
+  updateAdminSettings: (patch: Partial<AdminSettings>) => void;
+  adminAdjustUserWallet: (input: {
+    targetId: string;
+    isCurrentUser: boolean;
+    delta: number;
+    reason: string;
+  }) => AuthResult;
+  adminGiftEggs: (input: {
+    targetId: string;
+    isCurrentUser: boolean;
+    eggs: number;
+  }) => AuthResult;
+  adminToggleUserStatus: (userId: string) => void;
+  adminApproveDeposit: (id: string, isCurrentUser: boolean) => void;
+  adminRejectDeposit: (id: string, isCurrentUser: boolean) => void;
+  adminApproveWithdrawal: (id: string, isCurrentUser: boolean) => void;
+  adminRejectWithdrawal: (id: string, isCurrentUser: boolean) => void;
+  // Extended Enterprise Admin Panel actions
+  activeAdmin: AdminAccount;
+  setActiveAdminId: (id: string) => void;
+  viewAsUser: string | null;
+  setViewAsUser: (username: string | null) => void;
+  logAdminAction: (entry: Omit<AuditLogEntry, 'id' | 'timestamp' | 'actorName' | 'actorEmail' | 'actorRole'>) => void;
+  adminBanUser: (input: { targetId: string; isCurrentUser: boolean; reason: string; instructions: string }) => AuthResult;
+  adminUnbanUser: (input: { targetId: string; isCurrentUser: boolean; reason: string }) => AuthResult;
+  adminUpdateUserNote: (input: { targetId: string; isCurrentUser: boolean; note: string }) => void;
+  adminSendPersonalNotification: (input: { username: string; isCurrentUser: boolean; title: string; body: string }) => void;
+  adminSendPasswordReset: (email: string, username: string) => void;
+  adminApproveDepositWithAudit: (id: string, isCurrentUser: boolean, note?: string) => void;
+  adminRejectDepositWithReason: (id: string, isCurrentUser: boolean, reason: string) => void;
+  adminApproveWithdrawalWithRef: (id: string, isCurrentUser: boolean, payoutRef: string) => void;
+  adminRejectWithdrawalWithReason: (id: string, isCurrentUser: boolean, reason: string) => void;
+  adminSaveHenCatalogItem: (item: HenCatalogItem) => void;
+  adminToggleHenCatalogItem: (id: string) => void;
+  adminSaveReferralLevels: (levels: ReferralLevelConfig[], reason: string) => void;
+  adminCreateAnnouncement: (input: Omit<AnnouncementItem, 'id' | 'createdAt' | 'createdBy'>) => void;
+  adminToggleAnnouncement: (id: string) => void;
+  adminDeleteAnnouncement: (id: string) => void;
+  adminReplyTicket: (ticketId: string, text: string, status?: TicketStatus) => void;
+  adminUpdateTicketStatus: (ticketId: string, status: TicketStatus) => void;
+  submitSupportTicket: (input: { subject: string; category: SupportTicket['category']; message: string }) => void;
+  adminSetMaintenance: (input: { enabled: boolean; message: string; endTime: string }) => void;
+  adminAddOrUpdateAccount: (account: AdminAccount) => void;
+  adminToggleAccountActive: (id: string) => void;
+}
+
+const FarmContext = createContext<FarmContextValue | null>(null);
+
+// Simple local hash for client-only demo auth storage (no real backend/secrets)
+function encodeLocalPass(raw: string): string {
+  let h = 2166136261;
+  const salted = `pinkcoop::${raw}`;
+  for (let i = 0; i < salted.length; i += 1) {
+    h ^= salted.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return `pc_${(h >>> 0).toString(16)}`;
+}
+
+// Demo accounts removed for live production mode
+const LEGACY_DEMO_USERNAMES = new Set(['amira_farm']);
+
+// Reserved Owner Admin account (password stored strictly as salted hash)
+const LEGACY_OWNER_PASSWORD_HASH = 'pc_9193b7e';
+const OWNER_ADMIN_ACCOUNT: LocalAccount = {
+  username: 'Faqeersajid',
+  displayName: 'Sajid Malik',
+  email: 'eggbazar.online@gmail.com',
+  phone: '',
+  passwordHash: 'pc_45a5337e',
+  referredBy: 'Owner',
+  joinedDate: '22 Dec 2026',
+};
+
+function ensureOwnerAccount(list: LocalAccount[]): LocalAccount[] {
+  const cleaned = list.filter(
+    (a) => a && !LEGACY_DEMO_USERNAMES.has((a.username ?? '').toLowerCase())
+  );
+  const idx = cleaned.findIndex(
+    (a) => a.username.toLowerCase() === OWNER_ADMIN_ACCOUNT.username.toLowerCase()
+  );
+  if (idx === -1) return [OWNER_ADMIN_ACCOUNT, ...cleaned];
+  if (cleaned[idx].passwordHash === LEGACY_OWNER_PASSWORD_HASH) {
+    return cleaned.map((a, i) =>
+      i === idx ? { ...a, passwordHash: OWNER_ADMIN_ACCOUNT.passwordHash } : a
+    );
+  }
+  return cleaned;
+}
+
+interface BlockedSignups {
+  emails: string[];
+  phones: string[];
+}
+
+function loadBlockedSignups(): BlockedSignups {
+  try {
+    const raw = localStorage.getItem(BLOCKED_SIGNUPS_KEY);
+    if (!raw) return { emails: [], phones: [] };
+    const parsed = JSON.parse(raw) as Partial<BlockedSignups>;
+    return {
+      emails: Array.isArray(parsed.emails) ? parsed.emails : [],
+      phones: Array.isArray(parsed.phones) ? parsed.phones : [],
+    };
+  } catch {
+    return { emails: [], phones: [] };
+  }
+}
+
+function saveBlockedSignups(data: BlockedSignups) {
+  try {
+    localStorage.setItem(BLOCKED_SIGNUPS_KEY, JSON.stringify(data));
+  } catch {
+    // Ignore storage quota errors
+  }
+}
+
+const GMAIL_REGEX = /^[a-z0-9](?:[a-z0-9._%+-]{1,62}[a-z0-9])?@gmail\.com$/i;
+const FAKE_EMAIL_PREFIXES = new Set([
+  'test', 'fake', 'abc', 'abcd', 'asdf', 'qwerty', 'demo', 'temp', 'sample', 'user', 'none', 'spam', 'aaa', 'xxx',
+]);
+const FAKE_NAMES = new Set([
+  'test', 'fake', 'asdf', 'qwerty', 'abc', 'abcd', 'user', 'admin', 'demo', 'none', 'name', 'sample', 'xxx',
+]);
+
+function normalizePhoneDigits(raw: string): string {
+  return raw.replace(/\D/g, '');
+}
+
+function isFakePhonePattern(digits: string): boolean {
+  if (/^(\d)\1+$/.test(digits)) return true; // 00000000000, 11111111111
+  if (digits === '12345678901' || digits === '01234567890' || digits === '98765432109') return true;
+  if (digits.startsWith('0300000') || digits.startsWith('0311111') || digits.startsWith('0322222')) return true;
+  return false;
+}
+
+function isFakeEmail(email: string): boolean {
+  const local = email.split('@')[0]?.toLowerCase() ?? '';
+  if (FAKE_EMAIL_PREFIXES.has(local)) return true;
+  if (/^(.)\1{2,}$/.test(local)) return true;
+  return false;
+}
+
+function loadAccounts(): LocalAccount[] {
+  try {
+    const raw = localStorage.getItem(ACCOUNTS_KEY);
+    const parsed = raw ? (JSON.parse(raw) as LocalAccount[]) : [];
+    return ensureOwnerAccount(Array.isArray(parsed) ? parsed : []);
+  } catch {
+    return [OWNER_ADMIN_ACCOUNT];
+  }
+}
+
+const CLEAN_LAUNCH_VERSION = 1;
+const LEGACY_DUMMY_USER_IDS = new Set(['usr-saba', 'usr-hassan', 'usr-nida', 'usr-bilal', 'usr-fatima']);
+const LEGACY_DUMMY_USERNAMES = new Set([
+  'amira_farm', 'saba_coop', 'hassan_eggs', 'hassan_farm', 'nida_farm', 'bilal_coop', 'bilal_eggs', 'fatima_hen', 'zain_coop',
+]);
+const LEGACY_DUMMY_DEPOSIT_IDS = new Set(['dep-seed-1', 'adep-101', 'adep-102', 'adep-103']);
+const LEGACY_DUMMY_WITHDRAWAL_IDS = new Set(['wd-seed-1', 'awd-201', 'awd-202']);
+const LEGACY_DUMMY_AUDIT_IDS = new Set(['aud-1001', 'aud-1002']);
+const LEGACY_DUMMY_LEDGER_IDS = new Set(['ldg-201', 'ldg-202', 'ldg-203', 'ldg-204']);
+const LEGACY_DUMMY_TICKET_IDS = new Set(['tkt-901', 'tkt-902']);
+const LEGACY_DUMMY_TX_IDS = new Set(['tx-100', 'tx-101', 'tx-102', 'tx-103', 'tx-104', 'tx-105']);
+const LEGACY_DUMMY_NOTIF_IDS = new Set(['notif-1', 'notif-2', 'notif-3']);
+
+function sanitizeFarmState(parsed: Partial<FarmState>): FarmState {
+  if (!parsed || !Array.isArray(parsed.plans) || typeof parsed.walletBalance !== 'number') {
+    return INITIAL_FARM_STATE;
+  }
+  const needsCleanLaunchWipe = parsed.cleanLaunchVersion !== CLEAN_LAUNCH_VERSION;
+    const needsPricingMigration = parsed.pricingVersion !== PRICING_VERSION;
+    const normalizedPlans: HenPlan[] = parsed.plans.map((p, idx) => {
+      const inferredBreed: HenBreed =
+        p.breed === 'desi' || p.name.toUpperCase().includes('DESI')
+          ? 'desi'
+          : needsPricingMigration && idx === 1 && parsed.plans!.length === 2 && p.id === 'plan-2'
+            ? 'desi'
+            : 'farmi';
+      if (needsPricingMigration && p.id === 'plan-2' && inferredBreed === 'desi') {
+        return {
+          ...p,
+          name: 'DESI HEN #1',
+          breed: 'desi',
+          unitPrice: DESI_HEN_UNIT_PRICE,
+        };
+      }
+      return {
+        ...p,
+        breed: inferredBreed,
+        unitPrice:
+          needsPricingMigration && inferredBreed === 'farmi'
+            ? HEN_UNIT_PRICE
+            : needsPricingMigration && inferredBreed === 'desi'
+              ? DESI_HEN_UNIT_PRICE
+              : p.unitPrice,
+      };
+    });
+
+    const isLegacyDemoProfile = LEGACY_DEMO_USERNAMES.has(
+      (parsed.profile?.username ?? '').toLowerCase()
+    );
+    const cleanedPlans = isLegacyDemoProfile
+      ? []
+      : normalizedPlans.filter((p) => p.id !== 'plan-1' && p.id !== 'plan-2');
+    const cleanedTransactions = isLegacyDemoProfile
+      ? []
+      : (Array.isArray(parsed.transactions) ? parsed.transactions : []).filter(
+          (t) => t && !LEGACY_DUMMY_TX_IDS.has(t.id)
+        );
+    const cleanedNotifications = isLegacyDemoProfile
+      ? []
+      : (Array.isArray(parsed.notifications) ? parsed.notifications : []).filter(
+          (n) => n && !LEGACY_DUMMY_NOTIF_IDS.has(n.id)
+        );
+    const cleanedPayoutAccounts = isLegacyDemoProfile
+      ? []
+      : (Array.isArray(parsed.payoutAccounts) ? parsed.payoutAccounts : []).filter(
+          (a) => a.id !== 'acct-demo-1'
+        );
+
+    if (needsCleanLaunchWipe) {
+      return {
+        ...INITIAL_FARM_STATE,
+        cleanLaunchVersion: CLEAN_LAUNCH_VERSION,
+        henUnitPrice: needsPricingMigration
+          ? HEN_UNIT_PRICE
+          : typeof parsed.henUnitPrice === 'number'
+            ? parsed.henUnitPrice
+            : HEN_UNIT_PRICE,
+        eggRate: needsPricingMigration
+          ? EGG_MARKET_RATE
+          : typeof parsed.eggRate === 'number'
+            ? parsed.eggRate
+            : EGG_MARKET_RATE,
+        desiHenUnitPrice: needsPricingMigration
+          ? DESI_HEN_UNIT_PRICE
+          : typeof parsed.desiHenUnitPrice === 'number'
+            ? parsed.desiHenUnitPrice
+            : DESI_HEN_UNIT_PRICE,
+        desiEggRate: needsPricingMigration
+          ? DESI_EGG_MARKET_RATE
+          : typeof parsed.desiEggRate === 'number'
+            ? parsed.desiEggRate
+            : DESI_EGG_MARKET_RATE,
+        pricingVersion: PRICING_VERSION,
+        depositAccounts:
+          Array.isArray(parsed.depositAccounts) && parsed.depositAccounts.length > 0
+            ? parsed.depositAccounts
+            : INITIAL_FARM_STATE.depositAccounts,
+        adminSettings: {
+          ...INITIAL_FARM_STATE.adminSettings,
+          ...(parsed.adminSettings ?? {}),
+          maintenance: {
+            ...INITIAL_FARM_STATE.adminSettings.maintenance!,
+            ...(parsed.adminSettings?.maintenance ?? {}),
+          },
+        },
+        adminAccounts: INITIAL_FARM_STATE.adminAccounts,
+        henCatalog:
+          Array.isArray(parsed.henCatalog) && parsed.henCatalog.length > 0
+            ? parsed.henCatalog.map((c) => ({ ...c, soldCount: 0, revenue: 0 }))
+            : INITIAL_FARM_STATE.henCatalog,
+        referralLevels:
+          Array.isArray(parsed.referralLevels) && parsed.referralLevels.length > 0
+            ? parsed.referralLevels
+            : INITIAL_FARM_STATE.referralLevels,
+        preferences: {
+          ...INITIAL_FARM_STATE.preferences,
+          ...(parsed.preferences ?? {}),
+        },
+      };
+    }
+
+    return {
+      ...INITIAL_FARM_STATE,
+      ...parsed,
+      cleanLaunchVersion: CLEAN_LAUNCH_VERSION,
+      walletBalance: isLegacyDemoProfile ? 0 : parsed.walletBalance,
+      totalWithdrawn: isLegacyDemoProfile ? 0 : (parsed.totalWithdrawn ?? 0),
+      pendingHens: isLegacyDemoProfile ? 0 : (parsed.pendingHens ?? 0),
+      pendingEggs: isLegacyDemoProfile ? 0 : (parsed.pendingEggs ?? 0),
+      eggsSold: isLegacyDemoProfile ? 0 : (parsed.eggsSold ?? 0),
+      plans: cleanedPlans,
+      transactions: cleanedTransactions,
+      notifications: cleanedNotifications,
+      henUnitPrice: needsPricingMigration
+        ? HEN_UNIT_PRICE
+        : typeof parsed.henUnitPrice === 'number'
+          ? parsed.henUnitPrice
+          : HEN_UNIT_PRICE,
+      eggRate: needsPricingMigration
+        ? EGG_MARKET_RATE
+        : typeof parsed.eggRate === 'number'
+          ? parsed.eggRate
+          : EGG_MARKET_RATE,
+      desiHenUnitPrice: needsPricingMigration
+        ? DESI_HEN_UNIT_PRICE
+        : typeof parsed.desiHenUnitPrice === 'number'
+          ? parsed.desiHenUnitPrice
+          : DESI_HEN_UNIT_PRICE,
+      desiEggRate: needsPricingMigration
+        ? DESI_EGG_MARKET_RATE
+        : typeof parsed.desiEggRate === 'number'
+          ? parsed.desiEggRate
+          : DESI_EGG_MARKET_RATE,
+      pricingVersion: PRICING_VERSION,
+      payoutAccounts: cleanedPayoutAccounts,
+      profile: isLegacyDemoProfile
+        ? INITIAL_FARM_STATE.profile
+        : {
+            ...INITIAL_FARM_STATE.profile,
+            ...(parsed.profile ?? {}),
+          },
+      referrals: isLegacyDemoProfile
+        ? INITIAL_FARM_STATE.referrals
+        : {
+            ...INITIAL_FARM_STATE.referrals,
+            ...(parsed.referrals ?? {}),
+          },
+      depositAccounts: Array.isArray(parsed.depositAccounts) && parsed.depositAccounts.length > 0
+        ? parsed.depositAccounts
+        : INITIAL_FARM_STATE.depositAccounts,
+      adminUsers: (Array.isArray(parsed.adminUsers) ? parsed.adminUsers : []).filter(
+        (u) =>
+          u &&
+          !LEGACY_DUMMY_USER_IDS.has(u.id) &&
+          !LEGACY_DUMMY_USERNAMES.has((u.username ?? '').toLowerCase())
+      ),
+      adminDeposits: (Array.isArray(parsed.adminDeposits) ? parsed.adminDeposits : []).filter(
+        (d) => d && !LEGACY_DUMMY_DEPOSIT_IDS.has(d.id) && !LEGACY_DUMMY_USERNAMES.has((d.username ?? '').toLowerCase())
+      ),
+      adminWithdrawals: (Array.isArray(parsed.adminWithdrawals) ? parsed.adminWithdrawals : []).filter(
+        (w) => w && !LEGACY_DUMMY_WITHDRAWAL_IDS.has(w.id) && !LEGACY_DUMMY_USERNAMES.has((w.username ?? '').toLowerCase())
+      ),
+      depositRequests: (Array.isArray(parsed.depositRequests) ? parsed.depositRequests : []).filter(
+        (d) => d && !LEGACY_DUMMY_DEPOSIT_IDS.has(d.id)
+      ),
+      withdrawalRequests: (Array.isArray(parsed.withdrawalRequests) ? parsed.withdrawalRequests : []).filter(
+        (w) => w && !LEGACY_DUMMY_WITHDRAWAL_IDS.has(w.id)
+      ),
+      adminSettings: {
+        ...INITIAL_FARM_STATE.adminSettings,
+        ...(parsed.adminSettings ?? {}),
+        maintenance: {
+          ...INITIAL_FARM_STATE.adminSettings.maintenance!,
+          ...(parsed.adminSettings?.maintenance ?? {}),
+        },
+      },
+      adminAccounts: INITIAL_FARM_STATE.adminAccounts,
+      auditLogs: (Array.isArray(parsed.auditLogs) ? parsed.auditLogs : []).filter(
+        (l) => l && !LEGACY_DUMMY_AUDIT_IDS.has(l.id)
+      ),
+      ledgerEntries: (Array.isArray(parsed.ledgerEntries) ? parsed.ledgerEntries : []).filter(
+        (l) => l && !LEGACY_DUMMY_LEDGER_IDS.has(l.id) && !LEGACY_DUMMY_USERNAMES.has((l.username ?? '').toLowerCase())
+      ),
+      henCatalog:
+        Array.isArray(parsed.henCatalog) && parsed.henCatalog.length > 0
+          ? parsed.henCatalog.map((c) =>
+              (c.id === 'cat-farmi' && c.soldCount === 15) ||
+              (c.id === 'cat-desi' && c.soldCount === 5)
+                ? { ...c, soldCount: 0, revenue: 0 }
+                : c
+            )
+          : INITIAL_FARM_STATE.henCatalog,
+      referralLevels:
+        Array.isArray(parsed.referralLevels) && parsed.referralLevels.length > 0
+          ? parsed.referralLevels
+          : INITIAL_FARM_STATE.referralLevels,
+      announcements: (Array.isArray(parsed.announcements) ? parsed.announcements : []).filter(
+        (a) => a && a.id !== 'ann-1'
+      ),
+      supportTickets: (Array.isArray(parsed.supportTickets) ? parsed.supportTickets : []).filter(
+        (t) => t && !LEGACY_DUMMY_TICKET_IDS.has(t.id) && !LEGACY_DUMMY_USERNAMES.has((t.username ?? '').toLowerCase())
+      ),
+      adminLiveAlerts: (Array.isArray(parsed.adminLiveAlerts) ? parsed.adminLiveAlerts : []).filter(
+        (a) => a && !LEGACY_DUMMY_USERNAMES.has((a.username ?? '').toLowerCase())
+      ),
+      currentUserBan: parsed.currentUserBan ?? INITIAL_FARM_STATE.currentUserBan,
+      currentUserNotes: parsed.currentUserNotes ?? '',
+      preferences: {
+        ...INITIAL_FARM_STATE.preferences,
+        ...(parsed.preferences ?? {}),
+      },
+    };
+}
+
+function loadInitialState(): FarmState {
+  try {
+    const raw = localStorage.getItem(STORAGE_KEY);
+    if (!raw) return INITIAL_FARM_STATE;
+    const parsed = JSON.parse(raw) as Partial<FarmState>;
+    return sanitizeFarmState(parsed);
+  } catch {
+    return INITIAL_FARM_STATE;
+  }
+}
+
+function loadSessionUser(): string | null {
+  try {
+    const val = localStorage.getItem(SESSION_KEY);
+    if (!val || LEGACY_DEMO_USERNAMES.has(val.toLowerCase())) return null;
+    return val;
+  } catch {
+    return null;
+  }
+}
+
+function loadOnboarded(): boolean {
+  try {
+    return localStorage.getItem(ONBOARDED_KEY) === 'true';
+  } catch {
+    return false;
+  }
+}
+
+const MS_PER_DAY = 86_400_000;
+
+function runAutoDailyEggAccrual(
+  prev: FarmState,
+  nowMs: number,
+  forceOneCycle = false
+): FarmState {
+  if (prev.plans.length === 0) {
+    return prev.lastEggAccrualAt ? prev : { ...prev, lastEggAccrualAt: nowMs };
+  }
+
+  let farmiAdded = 0;
+  let desiAdded = 0;
+  let anyChanged = false;
+
+  const updatedPlans = prev.plans.map((plan) => {
+    if (plan.status !== 'Active' || plan.remainingDays <= 0) return plan;
+
+    const anchor = typeof plan.lastAccrualAt === 'number' ? plan.lastAccrualAt : nowMs;
+    const elapsedDays = forceOneCycle
+      ? 1
+      : Math.floor((nowMs - anchor) / MS_PER_DAY);
+
+    if (elapsedDays < 1) {
+      if (typeof plan.lastAccrualAt !== 'number') {
+        anyChanged = true;
+        return { ...plan, lastAccrualAt: anchor };
+      }
+      return plan;
+    }
+
+    const daysToCredit = Math.min(plan.remainingDays, elapsedDays);
+    if (daysToCredit <= 0) return plan;
+
+    const earned = daysToCredit * plan.quantity * plan.dailyEggRate;
+    const nextRemaining = Math.max(0, plan.remainingDays - daysToCredit);
+    const breed: HenBreed = plan.breed === 'desi' ? 'desi' : 'farmi';
+    if (breed === 'desi') desiAdded += earned;
+    else farmiAdded += earned;
+
+    anyChanged = true;
+    return {
+      ...plan,
+      collectedEggs: plan.collectedEggs + earned,
+      availableToSell: plan.availableToSell + earned,
+      remainingDays: nextRemaining,
+      status: nextRemaining === 0 ? ('Completed' as const) : ('Active' as const),
+      lastAccrualAt: forceOneCycle ? nowMs : anchor + daysToCredit * MS_PER_DAY,
+    };
+  });
+
+  if (!anyChanged) return prev;
+
+  const totalAdded = farmiAdded + desiAdded;
+  if (totalAdded <= 0) {
+    return { ...prev, plans: updatedPlans, lastEggAccrualAt: nowMs };
+  }
+
+  const parts: string[] = [];
+  if (farmiAdded > 0) parts.push(`${farmiAdded} Farmi`);
+  if (desiAdded > 0) parts.push(`${desiAdded} Desi`);
+  const detailText = `${parts.join(' + ')} daily ${totalAdded === 1 ? 'egg' : 'eggs'} added automatically from active hens`;
+  const ts = formatNowTimestamp();
+
+  const harvestTx: FarmTransaction = {
+    id: `tx-auto-${nowMs}`,
+    type: 'harvest',
+    title: 'Auto Daily Egg Harvest',
+    detail: detailText,
+    amountLabel: `+${totalAdded} ${totalAdded === 1 ? 'Egg' : 'Eggs'}`,
+    positive: true,
+    timestamp: ts,
+  };
+
+  const harvestNotif: FarmNotification = {
+    id: `notif-auto-${nowMs}`,
+    title: `+${totalAdded} Daily ${totalAdded === 1 ? 'Egg' : 'Eggs'} Added!`,
+    body: `${detailText}. Ready to view in My Farm or sell anytime.`,
+    time: 'Just now',
+    read: false,
+    targetScreen: 'my-farm',
+  };
+
+  return {
+    ...prev,
+    plans: updatedPlans,
+    lastEggAccrualAt: nowMs,
+    transactions: [harvestTx, ...prev.transactions],
+    notifications: [harvestNotif, ...prev.notifications],
+  };
+}
+
+export function FarmProvider({ children }: { children: React.ReactNode }) {
+  const [state, setState] = useState<FarmState>(() => loadInitialState());
+  const [accounts, setAccounts] = useState<LocalAccount[]>(() => loadAccounts());
+  const [sessionUsername, setSessionUsername] = useState<string | null>(() => loadSessionUser());
+  const [hasCompletedOnboarding, setHasCompletedOnboarding] = useState<boolean>(() =>
+    loadOnboarded()
+  );
+  // Always launch with the branded Splash screen so the user sees it immediately
+  const [authStage, setAuthStage] = useState<AuthStage>('splash');
+  const [replayPending, setReplayPending] = useState(false);
+  const [authPrompt, setAuthPrompt] = useState<{ open: boolean; actionLabel: string } | null>(null);
+  const [adminRedirectPending, setAdminRedirectPending] = useState(false);
+  const clearAdminRedirect = useCallback(() => setAdminRedirectPending(false), []);
+  const [activeAdminId, setActiveAdminId] = useState<string>('adm-super-1');
+  const [viewAsUser, setViewAsUser] = useState<string | null>(null);
+  const [toast, setToast] = useState<{
+    id: number;
+    message: string;
+    tone: 'success' | 'info' | 'error';
+  } | null>(null);
+
+  const openAuthPrompt = useCallback((actionLabel = 'continue') => {
+    setAuthPrompt({ open: true, actionLabel });
+  }, []);
+
+  const closeAuthPrompt = useCallback(() => {
+    setAuthPrompt(null);
+  }, []);
+
+  const isExternalSyncRef = useRef(false);
+  const isCloudStateIncomingRef = useRef(false);
+  const isCloudAccountsIncomingRef = useRef(false);
+  const lastCloudStateFingerprintRef = useRef<string>('');
+  const lastCloudAccountsFingerprintRef = useRef<string>('');
+  const cloudReadyRef = useRef(false);
+  const channelRef = useRef<BroadcastChannel | null>(null);
+  const latestAlertIdRef = useRef<string | null>(
+    state.adminLiveAlerts?.[0]?.id ?? null
+  );
+
+  // Connect to owner's Firebase Firestore (eggbazar-4bf04) for real-time cross-device sync
+  useEffect(() => {
+    void testFirestoreConnection();
+
+    const stateDocRef = doc(db, 'app_state', 'global');
+    const accountsDocRef = doc(db, 'accounts', 'registry');
+
+    const unsubState = onSnapshot(
+      stateDocRef,
+      (snap) => {
+        cloudReadyRef.current = true;
+        if (!snap.exists()) return;
+        const incoming = snap.data() as { payload?: FarmState };
+        const rawNext = incoming?.payload;
+        if (!rawNext || !Array.isArray(rawNext.plans)) return;
+
+        const cleanNext = sanitizeFarmState(rawNext);
+        const { coopSecondsRemaining: _skipRaw, ...restRaw } = rawNext;
+        const { coopSecondsRemaining: _skipClean, ...restClean } = cleanNext;
+        const rawFp = JSON.stringify(restRaw);
+        const fp = JSON.stringify(restClean);
+        const hadDummyData = rawFp !== fp;
+
+        if (!hadDummyData && fp === lastCloudStateFingerprintRef.current) return;
+
+        const newestAlert = cleanNext.adminLiveAlerts?.[0];
+        const isBrandNewAlert =
+          Boolean(newestAlert) &&
+          newestAlert!.id !== latestAlertIdRef.current &&
+          !newestAlert!.read;
+        latestAlertIdRef.current = newestAlert?.id ?? null;
+
+        if (!hadDummyData) {
+          // Only suppress echoing back when Firestore was already clean
+          lastCloudStateFingerprintRef.current = fp;
+          isCloudStateIncomingRef.current = true;
+          isExternalSyncRef.current = true;
+        }
+        setState((prev) => ({
+          ...cleanNext,
+          coopSecondsRemaining: prev.coopSecondsRemaining,
+        }));
+
+        if (isBrandNewAlert && newestAlert) {
+          setToast({
+            id: Date.now() + Math.floor(Math.random() * 1000),
+            message: `${newestAlert.title}: ${newestAlert.detail}`,
+            tone: 'info',
+          });
+        }
+      },
+      (error) => {
+        logFirestoreSyncError(error, OperationType.GET, 'app_state/global');
+      }
+    );
+
+    const unsubAccounts = onSnapshot(
+      accountsDocRef,
+      (snap) => {
+        if (!snap.exists()) return;
+        const incoming = snap.data() as { list?: LocalAccount[] };
+        const next = incoming?.list;
+        if (!Array.isArray(next)) return;
+
+        const fp = JSON.stringify(next);
+        if (fp === lastCloudAccountsFingerprintRef.current) return;
+        lastCloudAccountsFingerprintRef.current = fp;
+
+        isCloudAccountsIncomingRef.current = true;
+        isExternalSyncRef.current = true;
+        setAccounts(ensureOwnerAccount(next));
+      },
+      (error) => {
+        logFirestoreSyncError(error, OperationType.GET, 'accounts/registry');
+      }
+    );
+
+    return () => {
+      unsubState();
+      unsubAccounts();
+    };
+  }, []);
+
+  // Set up cross-tab real-time channel so Admin Panel & User Panel stay 100% live in sync
+  useEffect(() => {
+    const applyIncomingState = (raw: string | null) => {
+      if (!raw) return;
+      try {
+        const rawNext = JSON.parse(raw) as FarmState;
+        if (!rawNext || !Array.isArray(rawNext.plans)) return;
+        const next = sanitizeFarmState(rawNext);
+        const newestAlert = next.adminLiveAlerts?.[0];
+        const isBrandNewAlert =
+          Boolean(newestAlert) && newestAlert!.id !== latestAlertIdRef.current && !newestAlert!.read;
+        latestAlertIdRef.current = newestAlert?.id ?? null;
+        isExternalSyncRef.current = true;
+        setState(next);
+        if (isBrandNewAlert && newestAlert) {
+          setToast({
+            id: Date.now() + Math.floor(Math.random() * 1000),
+            message: `${newestAlert.title}: ${newestAlert.detail}`,
+            tone: 'info',
+          });
+        }
+      } catch {
+        // Ignore malformed external payload
+      }
+    };
+
+    const applyIncomingAccounts = (raw: string | null) => {
+      if (!raw) return;
+      try {
+        const next = JSON.parse(raw) as LocalAccount[];
+        if (!Array.isArray(next)) return;
+        isExternalSyncRef.current = true;
+        setAccounts(ensureOwnerAccount(next));
+      } catch {
+        // Ignore
+      }
+    };
+
+    const onStorage = (e: StorageEvent) => {
+      if (e.key === STORAGE_KEY) applyIncomingState(e.newValue);
+      if (e.key === ACCOUNTS_KEY) applyIncomingAccounts(e.newValue);
+    };
+    window.addEventListener('storage', onStorage);
+
+    let channel: BroadcastChannel | null = null;
+    if (typeof BroadcastChannel !== 'undefined') {
+      try {
+        channel = new BroadcastChannel(SYNC_CHANNEL_NAME);
+        channelRef.current = channel;
+        channel.onmessage = (event) => {
+          const data = event.data as { type?: string; raw?: string } | null;
+          if (!data?.type || !data.raw) return;
+          if (data.type === 'STATE_UPDATE') applyIncomingState(data.raw);
+          if (data.type === 'ACCOUNTS_UPDATE') applyIncomingAccounts(data.raw);
+        };
+      } catch {
+        // Ignore restricted BroadcastChannel environments
+      }
+    }
+
+    return () => {
+      window.removeEventListener('storage', onStorage);
+      channel?.close();
+      channelRef.current = null;
+    };
+  }, []);
+
+  useEffect(() => {
+    latestAlertIdRef.current = state.adminLiveAlerts?.[0]?.id ?? null;
+    if (isExternalSyncRef.current) {
+      isExternalSyncRef.current = false;
+      isCloudStateIncomingRef.current = false;
+      return;
+    }
+    try {
+      const serialized = JSON.stringify(state);
+      localStorage.setItem(STORAGE_KEY, serialized);
+      channelRef.current?.postMessage({ type: 'STATE_UPDATE', raw: serialized });
+    } catch {
+      // Ignore storage quota errors gracefully
+    }
+
+    if (isCloudStateIncomingRef.current) {
+      isCloudStateIncomingRef.current = false;
+      return;
+    }
+
+    // Debounced Firestore sync excluding 1s countdown ticks to preserve write quota
+    const { coopSecondsRemaining: _skipSec, ...persistable } = state;
+    const fp = JSON.stringify(persistable);
+    if (fp === lastCloudStateFingerprintRef.current) return;
+
+    const timer = window.setTimeout(() => {
+      if (!cloudReadyRef.current) return;
+      lastCloudStateFingerprintRef.current = fp;
+      const cleaned = stripUndefinedDeep(persistable);
+      setDoc(
+        doc(db, 'app_state', 'global'),
+        { payload: cleaned, updatedAt: Date.now() },
+        { merge: true }
+      ).catch((error) => {
+        logFirestoreSyncError(error, OperationType.WRITE, 'app_state/global');
+      });
+    }, 1200);
+
+    return () => window.clearTimeout(timer);
+  }, [state]);
+
+  useEffect(() => {
+    if (isExternalSyncRef.current) {
+      isExternalSyncRef.current = false;
+      isCloudAccountsIncomingRef.current = false;
+      return;
+    }
+    try {
+      const serialized = JSON.stringify(accounts);
+      localStorage.setItem(ACCOUNTS_KEY, serialized);
+      channelRef.current?.postMessage({ type: 'ACCOUNTS_UPDATE', raw: serialized });
+    } catch {
+      // Ignore
+    }
+
+    if (isCloudAccountsIncomingRef.current) {
+      isCloudAccountsIncomingRef.current = false;
+      return;
+    }
+
+    const fp = JSON.stringify(accounts);
+    if (fp === lastCloudAccountsFingerprintRef.current) return;
+
+    const timer = window.setTimeout(() => {
+      if (!cloudReadyRef.current) return;
+      lastCloudAccountsFingerprintRef.current = fp;
+      const cleaned = stripUndefinedDeep(accounts);
+      setDoc(
+        doc(db, 'accounts', 'registry'),
+        { list: cleaned, updatedAt: Date.now() },
+        { merge: true }
+      ).catch((error) => {
+        logFirestoreSyncError(error, OperationType.WRITE, 'accounts/registry');
+      });
+    }, 800);
+
+    return () => window.clearTimeout(timer);
+  }, [accounts]);
+
+  useEffect(() => {
+    try {
+      if (sessionUsername) {
+        localStorage.setItem(SESSION_KEY, sessionUsername);
+      } else {
+        localStorage.removeItem(SESSION_KEY);
+      }
+    } catch {
+      // Ignore
+    }
+  }, [sessionUsername]);
+
+  useEffect(() => {
+    try {
+      if (hasCompletedOnboarding) {
+        localStorage.setItem(ONBOARDED_KEY, 'true');
+      } else {
+        localStorage.removeItem(ONBOARDED_KEY);
+      }
+    } catch {
+      // Ignore
+    }
+  }, [hasCompletedOnboarding]);
+
+  // Keep profile hydrated from active session account after a clean launch wipe
+  useEffect(() => {
+    if (!sessionUsername) return;
+    const active = accounts.find(
+      (a) => a.username.toLowerCase() === sessionUsername.toLowerCase()
+    );
+    if (!active) return;
+    setState((prev) => {
+      if (prev.profile.username.trim().toLowerCase() === active.username.toLowerCase()) {
+        return prev;
+      }
+      return {
+        ...prev,
+        profile: {
+          ...prev.profile,
+          username: active.username,
+          displayName: active.displayName,
+          email: active.email,
+          phone: active.phone,
+          referredBy: active.referredBy,
+          joinedDate: active.joinedDate,
+        },
+        referrals: {
+          ...prev.referrals,
+          inviteUrl: `https://eggbazaar.app/ref/${active.username}`,
+        },
+      };
+    });
+  }, [accounts, sessionUsername]);
+
+  // Catch up any missed daily eggs automatically on initial load
+  useEffect(() => {
+    setState((prev) => runAutoDailyEggAccrual(prev, Date.now(), false));
+  }, []);
+
+  // Live countdown timer & automatic daily egg credit ONLY when signed in with active hens
+  useEffect(() => {
+    if (!sessionUsername) return;
+    const timer = window.setInterval(() => {
+      const nowMs = Date.now();
+      setState((prev) => {
+        const hasActiveHens = prev.plans.some((p) => p.status === 'Active' && p.quantity > 0);
+        if (!hasActiveHens) {
+          return prev.coopSecondsRemaining === 86400
+            ? prev
+            : { ...prev, coopSecondsRemaining: 86400 };
+        }
+        const nextSec = prev.coopSecondsRemaining > 0 ? prev.coopSecondsRemaining - 1 : 86399;
+        if (prev.coopSecondsRemaining === 0) {
+          const credited = runAutoDailyEggAccrual(prev, nowMs, true);
+          return { ...credited, coopSecondsRemaining: nextSec };
+        }
+        const caughtUp = runAutoDailyEggAccrual(prev, nowMs, false);
+        if (caughtUp === prev) {
+          return { ...prev, coopSecondsRemaining: nextSec };
+        }
+        return { ...caughtUp, coopSecondsRemaining: nextSec };
+      });
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [sessionUsername]);
+
+  // Auto-dismiss toast
+  useEffect(() => {
+    if (!toast) return;
+    const t = window.setTimeout(() => setToast(null), 3200);
+    return () => window.clearTimeout(t);
+  }, [toast]);
+
+  const showToast = useCallback(
+    (message: string, tone: 'success' | 'info' | 'error' = 'success') => {
+      setToast({ id: Date.now(), message, tone });
+    },
+    []
+  );
+
+  const dismissToast = useCallback(() => setToast(null), []);
+
+  const finishSplash = useCallback(() => {
+    if (replayPending) {
+      setReplayPending(false);
+      setAuthStage('onboarding');
+    } else {
+      // Show the full application professionally even before login (guest preview mode)
+      setAuthStage('app');
+    }
+  }, [replayPending]);
+
+  const completeOnboarding = useCallback((nextStage: 'login' | 'signup' = 'signup') => {
+    setHasCompletedOnboarding(true);
+    setReplayPending(false);
+    setAuthStage(nextStage);
+  }, []);
+
+  const replayIntro = useCallback(() => {
+    setReplayPending(true);
+    setAuthStage('splash');
+  }, []);
+
+  const loginAttemptsRef = useRef<{ count: number; lockUntil: number }>({ count: 0, lockUntil: 0 });
+
+  const isUsernameTaken = useCallback(
+    (rawUsername: string) => {
+      const clean = rawUsername.trim().toLowerCase();
+      if (!clean) return false;
+      if (clean === OWNER_ADMIN_ACCOUNT.username.toLowerCase()) return true;
+      return (
+        accounts.some((a) => a.username.toLowerCase() === clean) ||
+        state.adminUsers.some((u) => u.username.toLowerCase() === clean)
+      );
+    },
+    [accounts, state.adminUsers]
+  );
+
+  const login = useCallback(
+    (identifier: string, password: string): AuthResult => {
+      const now = Date.now();
+      if (loginAttemptsRef.current.lockUntil > now) {
+        const secs = Math.ceil((loginAttemptsRef.current.lockUntil - now) / 1000);
+        return {
+          ok: false,
+          message: `Too many wrong login attempts. Please wait ${secs} seconds and try again.`,
+        };
+      }
+
+      const rawId = identifier.trim();
+      const cleanId = rawId.toLowerCase();
+      const cleanDigits = normalizePhoneDigits(rawId);
+
+      if (!rawId) {
+        return { ok: false, message: 'Please enter your registered username, 11-digit number, or @gmail.com email.' };
+      }
+      if (rawId.includes('@') && !cleanId.endsWith('@gmail.com')) {
+        return {
+          ok: false,
+          message: 'Invalid email! Only a valid registered @gmail.com address is allowed.',
+        };
+      }
+      if (/^[\d\s\-()+]+$/.test(rawId) && cleanDigits.length !== 11) {
+        return {
+          ok: false,
+          message: 'Invalid mobile number! Please enter your exact 11-digit mobile number.',
+        };
+      }
+      if (!password || password.length < 6) {
+        return { ok: false, message: 'Please enter your valid account password.' };
+      }
+
+      const searchableAccounts = accounts.some(
+        (a) => a.username.toLowerCase() === OWNER_ADMIN_ACCOUNT.username.toLowerCase()
+      )
+        ? accounts
+        : [OWNER_ADMIN_ACCOUNT, ...accounts];
+
+      const found = searchableAccounts.find((acc) => {
+        const accPhone = normalizePhoneDigits(acc.phone ?? '');
+        return (
+          acc.username.toLowerCase() === cleanId ||
+          acc.email.toLowerCase() === cleanId ||
+          (cleanDigits.length === 11 && accPhone === cleanDigits)
+        );
+      });
+
+      if (!found || found.passwordHash !== encodeLocalPass(password)) {
+        loginAttemptsRef.current.count += 1;
+        if (loginAttemptsRef.current.count >= 5) {
+          loginAttemptsRef.current.lockUntil = Date.now() + 60_000;
+          loginAttemptsRef.current.count = 0;
+          return {
+            ok: false,
+            message: 'Account temporarily locked for 60 seconds after 5 failed login attempts.',
+          };
+        }
+        const remaining = 5 - loginAttemptsRef.current.count;
+        return {
+          ok: false,
+          message: `Invalid credentials! Real registered details required (${remaining} attempts left).`,
+        };
+      }
+
+      loginAttemptsRef.current = { count: 0, lockUntil: 0 };
+
+      const loggingInAsAdmin = state.adminAccounts.some(
+        (adm) => adm.active && adm.email.trim().toLowerCase() === found.email.trim().toLowerCase()
+      );
+
+      setState((prev) => ({
+        ...prev,
+        profile: {
+          ...prev.profile,
+          username: found.username,
+          displayName: found.displayName,
+          email: found.email,
+          phone: found.phone,
+          referredBy: found.referredBy,
+          joinedDate: found.joinedDate,
+        },
+        referrals: {
+          ...prev.referrals,
+          inviteUrl: `https://eggbazaar.app/ref/${found.username}`,
+        },
+      }));
+      setSessionUsername(found.username);
+      setHasCompletedOnboarding(true);
+      setAuthPrompt(null);
+      setAdminRedirectPending(loggingInAsAdmin);
+      setAuthStage('app');
+      showToast(
+        loggingInAsAdmin
+          ? `Welcome back, ${found.displayName}! Opening Admin Panel...`
+          : `Welcome back, ${found.displayName}!`,
+        'success'
+      );
+      return { ok: true, message: 'Signed in successfully.' };
+    },
+    [accounts, showToast, state.adminAccounts]
+  );
+
+  const signUp = useCallback(
+    (payload: SignUpPayload): AuthResult => {
+      const displayName = payload.displayName.trim().replace(/\s+/g, ' ');
+      const rawUsername = payload.username.trim().toLowerCase();
+      const username = rawUsername;
+      const email = payload.email.trim().toLowerCase();
+      const phoneDigits = normalizePhoneDigits(payload.phone);
+      const password = payload.password;
+      const referredBy = payload.referralCode?.trim().toLowerCase() || 'eggbazaar_official';
+
+      const blocked = loadBlockedSignups();
+      const blockAttempt = (badEmail?: string, badPhone?: string) => {
+        let changed = false;
+        const nextEmails = [...blocked.emails];
+        const nextPhones = [...blocked.phones];
+        if (badEmail && badEmail.length >= 4 && !nextEmails.includes(badEmail)) {
+          nextEmails.push(badEmail);
+          changed = true;
+        }
+        if (badPhone && badPhone.length >= 4 && !nextPhones.includes(badPhone)) {
+          nextPhones.push(badPhone);
+          changed = true;
+        }
+        if (changed) saveBlockedSignups({ emails: nextEmails, phones: nextPhones });
+      };
+
+      // 1. Check permanent blacklist from earlier invalid/fake registration attempts
+      if (email && blocked.emails.includes(email)) {
+        return {
+          ok: false,
+          message:
+            'This email address is permanently blocked because invalid/fake details were submitted earlier.',
+        };
+      }
+      if (phoneDigits && blocked.phones.includes(phoneDigits)) {
+        return {
+          ok: false,
+          message:
+            'This mobile number is permanently blocked because invalid/fake details were submitted earlier.',
+        };
+      }
+
+      // 2. Full Name strict validation (real name, letters & spaces only)
+      if (
+        displayName.length < 3 ||
+        !/^[a-zA-Z\s'.-]+$/.test(displayName) ||
+        FAKE_NAMES.has(displayName.toLowerCase())
+      ) {
+        return {
+          ok: false,
+          message: 'Please enter your real full name (letters only, minimum 3 characters).',
+        };
+      }
+
+      // 3. Username strict format & global uniqueness check
+      if (!/^[a-z0-9_]{4,20}$/.test(username)) {
+        return {
+          ok: false,
+          message: 'Username must be 4–20 characters using only lowercase letters, numbers, or underscore (_).',
+        };
+      }
+      const usernameTaken =
+        username === OWNER_ADMIN_ACCOUNT.username.toLowerCase() ||
+        accounts.some((a) => a.username.toLowerCase() === username) ||
+        state.adminUsers.some((u) => u.username.toLowerCase() === username);
+      if (usernameTaken) {
+        return {
+          ok: false,
+          message: `Username "@${username}" is already taken by another user! Choose a different unique username.`,
+        };
+      }
+
+      // 4. Mobile Number strict 11-digit validation & fake/duplicate block
+      if (phoneDigits.length !== 11 || !/^03\d{9}$/.test(phoneDigits) || isFakePhonePattern(phoneDigits)) {
+        blockAttempt(undefined, phoneDigits || undefined);
+        return {
+          ok: false,
+          message:
+            'Invalid mobile number! Enter your real 11-digit Pakistani mobile number starting with 03 (e.g. 03001234567). This wrong number is now blocked.',
+        };
+      }
+      const phoneExists =
+        accounts.some((a) => normalizePhoneDigits(a.phone ?? '') === phoneDigits) ||
+        state.adminUsers.some((u) => normalizePhoneDigits(u.phone ?? '') === phoneDigits);
+      if (phoneExists) {
+        return {
+          ok: false,
+          message: 'An account is already registered with this 11-digit mobile number.',
+        };
+      }
+
+      // 5. Email strict @gmail.com validation & fake/duplicate block
+      if (!email.endsWith('@gmail.com') || !GMAIL_REGEX.test(email) || isFakeEmail(email)) {
+        blockAttempt(email || undefined, undefined);
+        return {
+          ok: false,
+          message:
+            'Invalid email! Only a real, valid @gmail.com address is accepted. This invalid email is now blocked.',
+        };
+      }
+      const emailExists =
+        email === OWNER_ADMIN_ACCOUNT.email.toLowerCase() ||
+        accounts.some((a) => a.email.toLowerCase() === email) ||
+        state.adminUsers.some((u) => u.email.toLowerCase() === email);
+      if (emailExists) {
+        return {
+          ok: false,
+          message: 'An account is already registered with this @gmail.com address.',
+        };
+      }
+
+      // 6. Strong password enforcement
+      const hasMinLen = password.length >= 8;
+      const hasUpper = /[A-Z]/.test(password);
+      const hasLower = /[a-z]/.test(password);
+      const hasNumber = /\d/.test(password);
+      const hasSymbol = /[^A-Za-z0-9]/.test(password);
+      if (!hasMinLen || !hasUpper || !hasLower || !hasNumber || !hasSymbol) {
+        return {
+          ok: false,
+          message:
+            'Weak password! Use at least 8 characters with uppercase (A-Z), lowercase (a-z), a number (0-9), and a symbol (@#$%!).',
+        };
+      }
+
+      const joinedDate = formatTodayLabel();
+      const newAccount: LocalAccount = {
+        username,
+        displayName,
+        email,
+        phone: phoneDigits,
+        passwordHash: encodeLocalPass(password),
+        referredBy,
+        joinedDate,
+      };
+
+      setAccounts((prev) => [newAccount, ...prev]);
+
+      // Welcome the new farmer, immediately register them in Admin Directory, and push a live alert!
+      const signupNow = Date.now();
+      const signupTs = formatNowTimestamp();
+      setState((prev) => {
+        const alreadyInDirectory = prev.adminUsers.some(
+          (u) => u.username.toLowerCase() === username
+        );
+        const newAdminUserEntry = {
+          id: `usr-${username}-${signupNow}`,
+          username,
+          displayName,
+          email,
+          phone: phoneDigits,
+          joinedDate,
+          referredBy,
+          hens: 0,
+          eggsCollected: 0,
+          eggsSold: 0,
+          walletBalance: 0,
+          totalDeposits: 0,
+          totalWithdrawn: 0,
+          status: 'Active' as const,
+        };
+        const cleanRef = referredBy.replace(/^@/, '').toLowerCase();
+        const newUserAlert: AdminLiveAlert = {
+          id: `alert-usr-${signupNow}`,
+          kind: 'new_user',
+          title: 'New Verified User Joined',
+          detail: `${displayName} (@${username}) · ${phoneDigits} · ${email} · Ref @${referredBy}`,
+          username,
+          targetPage: 'users',
+          read: false,
+          timestamp: signupTs,
+        };
+        const updatedDirectory = prev.adminUsers.map((u) =>
+          u.username.toLowerCase() === cleanRef
+            ? { ...u, referralJoinsL1: (u.referralJoinsL1 ?? 0) + 1 }
+            : u
+        );
+        return {
+          ...prev,
+          profile: {
+            username,
+            displayName,
+            email,
+            phone: phoneDigits,
+            referredBy,
+            joinedDate,
+          },
+          walletBalance: 0,
+          totalWithdrawn: 0,
+          pendingHens: 0,
+          pendingEggs: 0,
+          eggsSold: 0,
+          plans: [],
+          payoutAccounts: [],
+          depositRequests: [],
+          withdrawalRequests: [],
+          transactions: [],
+          lastEggAccrualAt: signupNow,
+          referrals: {
+            totalReferrals: 0,
+            activeReferrals: 0,
+            referralRewardsEggs: 0,
+            claimedEggsCount: 0,
+            farmiHenClaimed: false,
+            desiHenClaimed: false,
+            inviteUrl: `https://eggbazaar.app/ref/${username}`,
+          },
+          adminUsers: alreadyInDirectory
+            ? updatedDirectory
+            : [newAdminUserEntry, ...updatedDirectory],
+          adminLiveAlerts: [newUserAlert, ...(prev.adminLiveAlerts ?? [])].slice(0, 50),
+          notifications: [
+            {
+              id: `notif-welcome-${signupNow}`,
+              title: `Welcome to EggBazaar, ${displayName}!`,
+              body: `Your farm @${username} is verified & ready. Make a deposit first to buy Farmi or Desi hens.`,
+              time: 'Just now',
+              read: false,
+              targetScreen: 'deposit',
+            },
+          ],
+        };
+      });
+
+      setSessionUsername(username);
+      setHasCompletedOnboarding(true);
+      setAuthPrompt(null);
+      setAuthStage('app');
+      showToast(`Account created! Welcome to EggBazaar, ${displayName}!`, 'success');
+      return { ok: true, message: 'Account created.' };
+    },
+    [accounts, showToast, state.adminUsers]
+  );
+
+  const logout = useCallback(() => {
+    setSessionUsername(null);
+    setAuthPrompt(null);
+    setAuthStage('app');
+    showToast('You have been logged out. Browse freely or log in anytime.', 'info');
+  }, [showToast]);
+
+  const buyHens = useCallback(
+    (
+      quantity: number,
+      _method: PaymentMethodId = 'wallet',
+      breed: HenBreed = 'farmi'
+    ): PurchaseResult => {
+      const cleanQty = Math.max(1, Math.min(999, Math.floor(quantity)));
+      const isDesi = breed === 'desi';
+      const unitPrice = isDesi ? state.desiHenUnitPrice : state.henUnitPrice;
+      const activeEggRate = isDesi ? state.desiEggRate : state.eggRate;
+      const breedLabel = isDesi ? 'DESI HEN' : 'FARMI HEN';
+      const breedPlural = isDesi ? 'DESI HENS' : 'FARMI HENS';
+      const totalCost = cleanQty * unitPrice;
+
+      if (!sessionUsername) {
+        const msg = 'Please log in or sign up first to buy hens.';
+        openAuthPrompt('buy hens');
+        showToast(msg, 'info');
+        return { ok: false, message: msg };
+      }
+
+      const approvedDeposits = state.depositRequests
+        .filter((d) => d.status === 'Approved')
+        .reduce((sum, d) => sum + d.amount, 0);
+      if (approvedDeposits <= 0) {
+        const msg = 'Deposit required first! Please deposit funds and wait for approval before buying hens.';
+        showToast(msg, 'error');
+        return { ok: false, message: msg };
+      }
+
+      // Always require sufficient EggBazaar Wallet balance before buying hens
+      if (totalCost > state.walletBalance) {
+        const shortfall = totalCost - state.walletBalance;
+        const msg = `Insufficient wallet balance. Please deposit at least ${formatRupees(shortfall)} first.`;
+        showToast(msg, 'error');
+        return { ok: false, message: msg };
+      }
+
+      const methodLabel = 'EggBazaar Wallet';
+
+      const now = Date.now();
+      const timestamp = formatNowTimestamp();
+      const breedCount =
+        state.plans.filter((p) => (p.breed ?? 'farmi') === breed).length + 1;
+      const planName = `${breedLabel} #${breedCount}`;
+      const durationDays = 300;
+      const currentActiveHens = state.plans
+        .filter((p) => p.status === 'Active')
+        .reduce((sum, p) => sum + p.quantity, 0);
+      const remainingWalletBalance = state.walletBalance - totalCost;
+
+      const receipt: BuyHenReceipt = {
+        refId: `EB-${isDesi ? 'DESI' : 'FRMI'}-${String(now).slice(-6)}`,
+        planName,
+        breed,
+        breedLabel,
+        quantity: cleanQty,
+        unitPrice,
+        eggRate: activeEggRate,
+        totalCost,
+        dailyEggs: cleanQty,
+        durationDays,
+        totalExpectedEggs: cleanQty * durationDays,
+        estimatedTotalValue: cleanQty * durationDays * activeEggRate,
+        methodLabel,
+        newTotalHens: currentActiveHens + cleanQty,
+        remainingWalletBalance,
+        timestamp,
+      };
+
+      setState((prev) => {
+        const newPlan: HenPlan = {
+          id: `plan-${now}`,
+          name: planName,
+          breed,
+          purchasedDate: formatTodayLabel(),
+          quantity: cleanQty,
+          dailyEggRate: 1,
+          collectedEggs: cleanQty,
+          availableToSell: cleanQty,
+          totalDays: durationDays,
+          remainingDays: durationDays,
+          unitPrice,
+          status: 'Active',
+          lastAccrualAt: now,
+        };
+
+        const tx: FarmTransaction = {
+          id: `tx-${now}`,
+          type: 'purchase',
+          title: `Bought ${cleanQty} ${cleanQty === 1 ? breedLabel : breedPlural}`,
+          detail: `${newPlan.name} · Instant activation + ${cleanQty} starter ${cleanQty === 1 ? 'egg' : 'eggs'}`,
+          amountLabel: `-${formatRupees(totalCost)}`,
+          positive: false,
+          timestamp,
+          method: methodLabel,
+        };
+
+        const notif: FarmNotification = {
+          id: `notif-${now}`,
+          title: `New ${breedLabel} Activated!`,
+          body: `${cleanQty} ${cleanQty === 1 ? 'hen is' : 'hens are'} now active in ${isDesi ? 'Desi Farm' : 'Farmi Farm'} with ${cleanQty} instant starter ${cleanQty === 1 ? 'egg' : 'eggs'}.`,
+          time: 'Just now',
+          read: false,
+          targetScreen: 'my-farm',
+        };
+
+        const hadActive = prev.plans.some((p) => p.status === 'Active' && p.quantity > 0);
+        return {
+          ...prev,
+          walletBalance: Math.max(0, prev.walletBalance - totalCost),
+          coopSecondsRemaining: hadActive ? prev.coopSecondsRemaining : 86400,
+          plans: [newPlan, ...prev.plans],
+          transactions: [tx, ...prev.transactions],
+          notifications: [notif, ...prev.notifications],
+        };
+      });
+
+      const msg = `Purchased ${cleanQty} ${cleanQty === 1 ? breedLabel : breedPlural}! Active instantly in My Farm.`;
+      showToast(msg, 'success');
+      return { ok: true, message: msg, receipt };
+    },
+    [
+      openAuthPrompt,
+      sessionUsername,
+      showToast,
+      state.depositRequests,
+      state.desiEggRate,
+      state.desiHenUnitPrice,
+      state.eggRate,
+      state.henUnitPrice,
+      state.plans,
+      state.walletBalance,
+    ]
+  );
+
+  const buyBothHens = useCallback(
+    (farmiQty: number, desiQty: number): PurchaseResult => {
+      const fQty = Math.max(0, Math.min(999, Math.floor(farmiQty)));
+      const dQty = Math.max(0, Math.min(999, Math.floor(desiQty)));
+      if (fQty === 0 && dQty === 0) {
+        return { ok: false, message: 'Select at least 1 Farmi Hen or 1 Desi Hen.' };
+      }
+
+      const fCost = fQty * state.henUnitPrice;
+      const dCost = dQty * state.desiHenUnitPrice;
+      const totalCost = fCost + dCost;
+
+      if (!sessionUsername) {
+        const msg = 'Please log in or sign up first to buy hens.';
+        openAuthPrompt('buy hens');
+        showToast(msg, 'info');
+        return { ok: false, message: msg };
+      }
+
+      const approvedDeposits = state.depositRequests
+        .filter((d) => d.status === 'Approved')
+        .reduce((sum, d) => sum + d.amount, 0);
+      if (approvedDeposits <= 0) {
+        const msg = 'Deposit required first! Please deposit funds and wait for approval before buying hens.';
+        showToast(msg, 'error');
+        return { ok: false, message: msg };
+      }
+
+      if (totalCost > state.walletBalance) {
+        const msg = `Insufficient wallet balance. Need ${formatRupees(totalCost)}, available ${formatRupees(state.walletBalance)}.`;
+        showToast(msg, 'error');
+        return { ok: false, message: msg };
+      }
+
+      const now = Date.now();
+      const todayLabel = formatTodayLabel();
+      const timestamp = formatNowTimestamp();
+      const durationDays = 300;
+      const parts: string[] = [];
+      if (fQty > 0) parts.push(`${fQty} Farmi ${fQty === 1 ? 'Hen' : 'Hens'}`);
+      if (dQty > 0) parts.push(`${dQty} Desi ${dQty === 1 ? 'Hen' : 'Hens'}`);
+      const comboLabel = parts.join(' + ');
+
+      setState((prev) => {
+        const newPlans: HenPlan[] = [];
+        if (dQty > 0) {
+          const desiPlanCount = prev.plans.filter((p) => p.breed === 'desi').length + 1;
+          newPlans.push({
+            id: `plan-desi-${now}`,
+            name: `DESI HEN #${desiPlanCount}`,
+            breed: 'desi',
+            purchasedDate: todayLabel,
+            quantity: dQty,
+            dailyEggRate: 1,
+            collectedEggs: dQty,
+            availableToSell: dQty,
+            totalDays: durationDays,
+            remainingDays: durationDays,
+            unitPrice: prev.desiHenUnitPrice,
+            status: 'Active',
+            lastAccrualAt: now,
+          });
+        }
+        if (fQty > 0) {
+          const farmiPlanCount = prev.plans.filter((p) => (p.breed ?? 'farmi') === 'farmi').length + 1;
+          newPlans.push({
+            id: `plan-farmi-${now + 1}`,
+            name: `FARMI HEN #${farmiPlanCount}`,
+            breed: 'farmi',
+            purchasedDate: todayLabel,
+            quantity: fQty,
+            dailyEggRate: 1,
+            collectedEggs: fQty,
+            availableToSell: fQty,
+            totalDays: durationDays,
+            remainingDays: durationDays,
+            unitPrice: prev.henUnitPrice,
+            status: 'Active',
+            lastAccrualAt: now,
+          });
+        }
+
+        const tx: FarmTransaction = {
+          id: `tx-combo-${now}`,
+          type: 'purchase',
+          title: `Bought ${comboLabel}`,
+          detail: `Instant activation in My Farm · ${durationDays}-day plans`,
+          amountLabel: `-${formatRupees(totalCost)}`,
+          positive: false,
+          timestamp,
+          method: 'EggBazaar Wallet',
+        };
+
+        const notif: FarmNotification = {
+          id: `notif-combo-${now}`,
+          title: 'Hens Activated Instantly!',
+          body: `${comboLabel} are now active in your Farmi Farm & Desi Farm sections.`,
+          time: 'Just now',
+          read: false,
+          targetScreen: 'my-farm',
+        };
+
+        const hadActive = prev.plans.some((p) => p.status === 'Active' && p.quantity > 0);
+        return {
+          ...prev,
+          walletBalance: Math.max(0, prev.walletBalance - totalCost),
+          coopSecondsRemaining: hadActive ? prev.coopSecondsRemaining : 86400,
+          plans: [...newPlans, ...prev.plans],
+          transactions: [tx, ...prev.transactions],
+          notifications: [notif, ...prev.notifications],
+        };
+      });
+
+      const msg = `Purchased ${comboLabel}! Active instantly in My Farm.`;
+      showToast(msg, 'success');
+      return { ok: true, message: msg };
+    },
+    [
+      openAuthPrompt,
+      sessionUsername,
+      showToast,
+      state.depositRequests,
+      state.desiHenUnitPrice,
+      state.henUnitPrice,
+      state.walletBalance,
+    ]
+  );
+
+  const addPayoutAccount = useCallback(
+    (input: AddPayoutInput): AddPayoutResult => {
+      const accountTitle = input.accountTitle.trim();
+      const accountNumber = input.accountNumber.trim();
+      const bankName = input.bankName?.trim();
+
+      if (accountTitle.length < 2) {
+        return { ok: false, message: 'Please enter the account holder name.' };
+      }
+      if (input.provider === 'bank' && (!bankName || bankName.length < 2)) {
+        return { ok: false, message: 'Please enter your bank name.' };
+      }
+      if (accountNumber.replace(/[^0-9a-zA-Z]/g, '').length < 8) {
+        return { ok: false, message: 'Please enter a valid account number or IBAN.' };
+      }
+
+      const meta = PAYOUT_PROVIDERS.find((p) => p.id === input.provider);
+      const providerLabel =
+        input.provider === 'bank' && bankName ? bankName : meta?.label ?? 'Account';
+
+      const newAccount: PayoutAccount = {
+        id: `acct-${Date.now()}`,
+        provider: input.provider,
+        providerLabel,
+        accountTitle,
+        accountNumber,
+        bankName: input.provider === 'bank' ? bankName : undefined,
+        createdAt: formatTodayLabel(),
+      };
+
+      setState((prev) => ({
+        ...prev,
+        payoutAccounts: [newAccount, ...prev.payoutAccounts],
+      }));
+
+      showToast(`${providerLabel} account added!`, 'success');
+      return { ok: true, message: 'Payout account saved.', account: newAccount };
+    },
+    [showToast]
+  );
+
+  const deletePayoutAccount = useCallback(
+    (id: string) => {
+      setState((prev) => ({
+        ...prev,
+        payoutAccounts: prev.payoutAccounts.filter((a) => a.id !== id),
+      }));
+      showToast('Payout account removed.', 'info');
+    },
+    [showToast]
+  );
+
+  const sellEggs = useCallback(
+    (quantity: number, payoutDestinationId = 'wallet', breed: HenBreed = 'farmi'): SellResult => {
+      if (!sessionUsername) {
+        const msg = 'Please log in or sign up first to sell eggs.';
+        openAuthPrompt('sell eggs');
+        showToast(msg, 'info');
+        return { ok: false, message: msg };
+      }
+      const isDesi = breed === 'desi';
+      const breedLabel = isDesi ? 'Desi Eggs' : 'Farmi Eggs';
+      const activeEggRate = isDesi ? state.desiEggRate : state.eggRate;
+
+      const totalBreedEggsBefore = state.plans
+        .filter((p) => (p.breed ?? 'farmi') === breed)
+        .reduce((sum, p) => sum + p.availableToSell, 0);
+      const totalEggsBefore = state.plans.reduce((sum, p) => sum + p.availableToSell, 0);
+
+      if (totalBreedEggsBefore <= 0) {
+        const msg = `You have no ${breedLabel.toLowerCase()} available to sell right now.`;
+        showToast(msg, 'error');
+        return { ok: false, message: msg };
+      }
+
+      const cleanQty = Math.floor(quantity);
+      const minSell = Math.max(1, state.adminSettings.minEggSellQty ?? 1);
+      if (cleanQty <= 0 || cleanQty > totalBreedEggsBefore) {
+        const msg = `Enter between 1 and ${totalBreedEggsBefore} ${breedLabel.toLowerCase()}.`;
+        showToast(msg, 'error');
+        return { ok: false, message: msg };
+      }
+      if (cleanQty < minSell && totalBreedEggsBefore >= minSell) {
+        const msg = `Minimum egg sell quantity is ${minSell} eggs.`;
+        showToast(msg, 'error');
+        return { ok: false, message: msg };
+      }
+
+      const now = Date.now();
+      const timestamp = formatNowTimestamp();
+      const payout = cleanQty * activeEggRate;
+      const selectedAccount =
+        payoutDestinationId !== 'wallet'
+          ? state.payoutAccounts.find((a) => a.id === payoutDestinationId)
+          : undefined;
+      const isWallet = !selectedAccount;
+      const destLabel = isWallet
+        ? 'EggBazaar Wallet'
+        : `${selectedAccount.providerLabel} · ${selectedAccount.accountNumber}`;
+
+      const remainingTotalEggs = Math.max(0, totalEggsBefore - cleanQty);
+      const newWalletBalance = isWallet ? state.walletBalance + payout : state.walletBalance;
+      const reqId = `wd-egg-${now}`;
+
+      const receipt: SellEggsReceipt = {
+        refId: `EB-${isDesi ? 'DEGG' : 'FEGG'}-${String(now).slice(-6)}`,
+        breed,
+        breedLabel,
+        eggsSold: cleanQty,
+        eggRate: activeEggRate,
+        payout,
+        destinationType: isWallet ? 'wallet' : 'external',
+        destinationTitle: isWallet ? 'EggBazaar Wallet' : selectedAccount.providerLabel,
+        destinationDetail: isWallet
+          ? 'Instant credit to your wallet'
+          : `${selectedAccount.accountTitle} · ${selectedAccount.accountNumber}`,
+        payoutStatus: isWallet ? 'Instant Credit' : 'Pending Admin Approval',
+        remainingTotalEggs,
+        newWalletBalance,
+        timestamp,
+      };
+
+      setState((prev) => {
+        // Deduct eggs FIFO strictly from matching breed plans without needing a plan picker
+        let toDeduct = cleanQty;
+        const updatedPlans = prev.plans.map((p) => {
+          if (toDeduct <= 0 || p.availableToSell <= 0) return p;
+          if ((p.breed ?? 'farmi') !== breed) return p;
+          const take = Math.min(p.availableToSell, toDeduct);
+          toDeduct -= take;
+          return { ...p, availableToSell: p.availableToSell - take };
+        });
+
+        const tx: FarmTransaction = {
+          id: isWallet ? `tx-${now}` : `tx-${reqId}`,
+          type: 'sale',
+          title: isWallet
+            ? `Sold ${breedLabel} in Market`
+            : `Sold ${breedLabel} · Payout Pending`,
+          detail: isWallet
+            ? `${cleanQty} ${breedLabel} sold at ${formatRupees(activeEggRate)}/Egg to EggBazaar Wallet`
+            : `${cleanQty} ${breedLabel} to ${selectedAccount.accountTitle} (${destLabel}) · Waiting for admin approval`,
+          amountLabel: `+${formatRupees(payout)}`,
+          positive: true,
+          timestamp,
+          method: isWallet ? 'EggBazaar Wallet' : 'Pending Approval',
+        };
+
+        const notif: FarmNotification = {
+          id: `notif-${now}`,
+          title: isWallet
+            ? `Sold ${cleanQty} ${breedLabel}!`
+            : `${breedLabel} Payout Queued (${formatRupees(payout)})`,
+          body: isWallet
+            ? `${formatRupees(payout)} has been credited instantly to your EggBazaar Wallet.`
+            : `${formatRupees(payout)} to ${selectedAccount.accountTitle} (${destLabel}) will be sent shortly after admin approval.`,
+          time: 'Just now',
+          read: false,
+          targetScreen: isWallet ? 'transactions' : 'withdraw',
+        };
+
+        // Queue external egg sale payouts in the live Admin Withdrawals table
+        const nextWithdrawalRequests: WithdrawalRequest[] = isWallet
+          ? prev.withdrawalRequests
+          : [
+              {
+                id: reqId,
+                amount: payout,
+                provider: selectedAccount.provider,
+                providerLabel: selectedAccount.providerLabel,
+                accountTitle: selectedAccount.accountTitle,
+                accountNumber: selectedAccount.accountNumber,
+                bankName: selectedAccount.bankName,
+                source: 'egg-sale',
+                eggsSold: cleanQty,
+                status: 'Pending',
+                createdAt: timestamp,
+              },
+              ...prev.withdrawalRequests,
+            ];
+
+        const nextLiveAlerts: AdminLiveAlert[] = isWallet
+          ? prev.adminLiveAlerts ?? []
+          : [
+              {
+                id: `alert-wd-${now}`,
+                kind: 'new_withdrawal' as const,
+                title: 'New Egg-Sale Payout Request',
+                detail: `${prev.profile.displayName} (@${prev.profile.username}) · ${formatRupees(payout)} to ${selectedAccount.providerLabel}`,
+                amount: payout,
+                username: prev.profile.username,
+                targetPage: 'withdrawals' as const,
+                read: false,
+                timestamp,
+              },
+              ...(prev.adminLiveAlerts ?? []),
+            ].slice(0, 50);
+
+        return {
+          ...prev,
+          walletBalance: isWallet ? prev.walletBalance + payout : prev.walletBalance,
+          eggsSold: prev.eggsSold + cleanQty,
+          plans: updatedPlans,
+          withdrawalRequests: nextWithdrawalRequests,
+          transactions: [tx, ...prev.transactions],
+          notifications: [notif, ...prev.notifications],
+          adminLiveAlerts: nextLiveAlerts,
+        };
+      });
+
+      const msg = isWallet
+        ? `Sold ${cleanQty} ${breedLabel} for ${formatRupees(payout)} to EggBazaar Wallet!`
+        : `Sold ${cleanQty} ${breedLabel}! ${formatRupees(payout)} queued to ${selectedAccount.providerLabel} for admin approval.`;
+      showToast(msg, 'success');
+      return { ok: true, message: msg, payout, receipt };
+    },
+    [
+      openAuthPrompt,
+      sessionUsername,
+      showToast,
+      state.desiEggRate,
+      state.eggRate,
+      state.payoutAccounts,
+      state.plans,
+      state.walletBalance,
+    ]
+  );
+
+  const collectPendingEggs = useCallback(() => {
+    if (!sessionUsername) {
+      openAuthPrompt('collect eggs');
+      showToast('Please log in or sign up first to collect eggs.', 'info');
+      return;
+    }
+    if (state.pendingEggs <= 0) {
+      showToast('All fresh eggs have already been collected.', 'info');
+      return;
+    }
+
+    const harvested = state.pendingEggs;
+
+    setState((prev) => {
+      if (prev.plans.length === 0) return prev;
+      const updatedPlans = prev.plans.map((plan, index) => {
+        if (index !== 0) return plan;
+        return {
+          ...plan,
+          collectedEggs: plan.collectedEggs + harvested,
+          availableToSell: plan.availableToSell + harvested,
+        };
+      });
+
+      const tx: FarmTransaction = {
+        id: `tx-${Date.now()}`,
+        type: 'harvest',
+        title: 'Collected Daily Eggs',
+        detail: `${harvested} fresh ${harvested === 1 ? 'egg' : 'eggs'} moved into your Egg Balance`,
+        amountLabel: `+${harvested} Eggs`,
+        positive: true,
+        timestamp: formatNowTimestamp(),
+      };
+
+      return {
+        ...prev,
+        pendingEggs: 0,
+        plans: updatedPlans,
+        transactions: [tx, ...prev.transactions],
+      };
+    });
+
+    showToast(`Collected ${harvested} fresh ${harvested === 1 ? 'egg' : 'eggs'}!`, 'success');
+  }, [openAuthPrompt, sessionUsername, showToast, state.pendingEggs]);
+
+  const claimReferralRewards = useCallback(
+    (kind: 'eggs' | 'farmi' | 'desi' | 'all' = 'all'): PurchaseResult => {
+      if (!sessionUsername) {
+        const msg = 'Please log in or sign up first to claim referral rewards.';
+        openAuthPrompt('claim referral rewards');
+        showToast(msg, 'info');
+        return { ok: false, message: msg };
+      }
+      const eggsPerRef = state.adminSettings.eggsPerReferral ?? 1;
+      const refsForFarmi = state.adminSettings.refsForFarmiHen ?? 30;
+      const refsForDesi = state.adminSettings.refsForDesiHen ?? 50;
+
+      const totalRefs = state.referrals.totalReferrals;
+      const alreadyClaimedEggs = state.referrals.claimedEggsCount ?? 0;
+      const eligibleEggs = totalRefs * eggsPerRef;
+      const claimableEggs = Math.max(0, eligibleEggs - alreadyClaimedEggs);
+      const canClaimFarmi = totalRefs >= refsForFarmi && !state.referrals.farmiHenClaimed;
+      const canClaimDesi = totalRefs >= refsForDesi && !state.referrals.desiHenClaimed;
+
+      const takeEggs = (kind === 'all' || kind === 'eggs') && claimableEggs > 0 ? claimableEggs : 0;
+      const takeFarmi = (kind === 'all' || kind === 'farmi') && canClaimFarmi;
+      const takeDesi = (kind === 'all' || kind === 'desi') && canClaimDesi;
+
+      if (takeEggs === 0 && !takeFarmi && !takeDesi) {
+        const msg =
+          kind === 'farmi' && state.referrals.farmiHenClaimed
+            ? 'Free Farmi Hen reward is already claimed and active in My Farm.'
+            : kind === 'desi' && state.referrals.desiHenClaimed
+              ? 'Free Desi Hen reward is already claimed and active in My Farm.'
+              : kind === 'farmi'
+                ? `Need ${Math.max(0, refsForFarmi - totalRefs)} more referrals to unlock Free Farmi Hen.`
+                : kind === 'desi'
+                  ? `Need ${Math.max(0, refsForDesi - totalRefs)} more referrals to unlock Free Desi Hen.`
+                  : 'No new referral rewards are ready to claim yet.';
+        showToast(msg, 'info');
+        return { ok: false, message: msg };
+      }
+
+      const now = Date.now();
+      const todayLabel = formatTodayLabel();
+      const ts = formatNowTimestamp();
+
+      const parts: string[] = [];
+      if (takeEggs > 0) parts.push(`${takeEggs} Free ${takeEggs === 1 ? 'Egg' : 'Eggs'}`);
+      if (takeFarmi) parts.push('1 Free Farmi Hen');
+      if (takeDesi) parts.push('1 Free Desi Hen');
+      const summaryText = parts.join(' + ');
+
+      setState((prev) => {
+        const liveEggsPerRef = prev.adminSettings.eggsPerReferral ?? 1;
+        const liveRefsForFarmi = prev.adminSettings.refsForFarmiHen ?? 30;
+        const liveRefsForDesi = prev.adminSettings.refsForDesiHen ?? 50;
+        const liveTotalRefs = prev.referrals.totalReferrals;
+        const liveClaimedEggs = prev.referrals.claimedEggsCount ?? 0;
+
+        const safeEggs =
+          kind === 'all' || kind === 'eggs'
+            ? Math.max(0, liveTotalRefs * liveEggsPerRef - liveClaimedEggs)
+            : 0;
+        const safeFarmi =
+          (kind === 'all' || kind === 'farmi') &&
+          liveTotalRefs >= liveRefsForFarmi &&
+          !prev.referrals.farmiHenClaimed;
+        const safeDesi =
+          (kind === 'all' || kind === 'desi') &&
+          liveTotalRefs >= liveRefsForDesi &&
+          !prev.referrals.desiHenClaimed;
+
+        if (safeEggs === 0 && !safeFarmi && !safeDesi) return prev;
+
+        const newPlans: HenPlan[] = [];
+        if (safeDesi) {
+          newPlans.push({
+            id: `plan-ref-desi-${now}`,
+            name: 'DESI HEN (Referral Reward)',
+            breed: 'desi',
+            purchasedDate: todayLabel,
+            quantity: 1,
+            dailyEggRate: 1,
+            collectedEggs: 0,
+            availableToSell: 0,
+            totalDays: 300,
+            remainingDays: 300,
+            unitPrice: 0,
+            status: 'Active',
+          });
+        }
+        if (safeFarmi) {
+          newPlans.push({
+            id: `plan-ref-farmi-${now}`,
+            name: 'FARMI HEN (Referral Reward)',
+            breed: 'farmi',
+            purchasedDate: todayLabel,
+            quantity: 1,
+            dailyEggRate: 1,
+            collectedEggs: 0,
+            availableToSell: 0,
+            totalDays: 300,
+            remainingDays: 300,
+            unitPrice: 0,
+            status: 'Active',
+          });
+        }
+
+        let updatedPlans = [...newPlans, ...prev.plans];
+        let nextPendingEggs = prev.pendingEggs;
+
+        if (safeEggs > 0) {
+          const farmiIdx = updatedPlans.findIndex(
+            (p) => (p.breed ?? 'farmi') === 'farmi' && p.status === 'Active'
+          );
+          const targetIdx = farmiIdx >= 0 ? farmiIdx : updatedPlans.length > 0 ? 0 : -1;
+          if (targetIdx >= 0) {
+            updatedPlans = updatedPlans.map((plan, idx) =>
+              idx === targetIdx
+                ? { ...plan, availableToSell: plan.availableToSell + safeEggs }
+                : plan
+            );
+          } else {
+            nextPendingEggs += safeEggs;
+          }
+        }
+
+        const safeParts: string[] = [];
+        if (safeEggs > 0) safeParts.push(`${safeEggs} Free ${safeEggs === 1 ? 'Egg' : 'Eggs'}`);
+        if (safeFarmi) safeParts.push('1 Free Farmi Hen');
+        if (safeDesi) safeParts.push('1 Free Desi Hen');
+        const label = safeParts.join(' + ');
+
+        const tx: FarmTransaction = {
+          id: `tx-ref-claim-${now}`,
+          type: 'referral',
+          title: 'Referral Rewards Claimed',
+          detail: `${label} activated in your account (${liveTotalRefs} referrals completed)`,
+          amountLabel:
+            safeFarmi || safeDesi
+              ? `+${safeEggs > 0 ? `${safeEggs} Eggs · ` : ''}${safeFarmi && safeDesi ? '2 Hens' : '1 Hen'}`
+              : `+${safeEggs} Eggs`,
+          positive: true,
+          timestamp: ts,
+        };
+
+        const notif: FarmNotification = {
+          id: `notif-ref-claim-${now}`,
+          title: 'Referral Rewards Activated!',
+          body: `${label} added directly to your EggBazaar account.`,
+          time: 'Just now',
+          read: false,
+          targetScreen: safeFarmi || safeDesi ? 'my-farm' : 'sell-eggs',
+        };
+
+        const updatedAdminUsers = prev.adminUsers.map((u) =>
+          u.username.toLowerCase() === prev.profile.username.toLowerCase()
+            ? {
+                ...u,
+                hens: u.hens + (safeFarmi ? 1 : 0) + (safeDesi ? 1 : 0),
+                freeEggsClaimed: liveClaimedEggs + safeEggs,
+                lastClaimDate: ts,
+              }
+            : u
+        );
+
+        return {
+          ...prev,
+          plans: updatedPlans,
+          pendingEggs: nextPendingEggs,
+          referrals: {
+            ...prev.referrals,
+            referralRewardsEggs: prev.referrals.referralRewardsEggs + safeEggs,
+            claimedEggsCount: liveClaimedEggs + safeEggs,
+            farmiHenClaimed: prev.referrals.farmiHenClaimed || safeFarmi,
+            desiHenClaimed: prev.referrals.desiHenClaimed || safeDesi,
+            lastClaimAt: ts,
+          },
+          transactions: [tx, ...prev.transactions],
+          notifications: [notif, ...prev.notifications],
+          adminUsers: updatedAdminUsers,
+        };
+      });
+
+      const okMsg = `Claimed ${summaryText}! Active in your account now.`;
+      showToast(okMsg, 'success');
+      return { ok: true, message: okMsg };
+    },
+    [
+      openAuthPrompt,
+      sessionUsername,
+      showToast,
+      state.adminSettings.eggsPerReferral,
+      state.adminSettings.refsForDesiHen,
+      state.adminSettings.refsForFarmiHen,
+      state.referrals.claimedEggsCount,
+      state.referrals.desiHenClaimed,
+      state.referrals.farmiHenClaimed,
+      state.referrals.totalReferrals,
+    ]
+  );
+
+  const submitDepositRequest = useCallback(
+    (input: {
+      amount: number;
+      provider: string;
+      tid: string;
+      senderName?: string;
+      senderNumber?: string;
+      receivingAccount?: string;
+    }): PurchaseResult => {
+      if (!sessionUsername) {
+        const msg = 'Please log in or sign up first to submit a deposit.';
+        openAuthPrompt('deposit funds');
+        showToast(msg, 'info');
+        return { ok: false, message: msg };
+      }
+      if (state.adminSettings.depositsEnabled === false) {
+        return { ok: false, message: 'Deposits are temporarily paused by admin.' };
+      }
+      const method = state.depositAccounts.find((a) => a.id === input.provider);
+      if (!method || method.enabled === false) {
+        return {
+          ok: false,
+          message: 'Selected payment method is unavailable. Please choose another enabled method.',
+        };
+      }
+
+      const cleanAmt = Math.floor(input.amount);
+      const minDep = method.minAmount ?? state.adminSettings.minDeposit ?? 100;
+      const maxDep = method.maxAmount ?? state.adminSettings.maxDeposit ?? 500000;
+      const cleanTid = input.tid.trim();
+      const cleanSenderName = input.senderName?.trim() || undefined;
+      if (cleanAmt < minDep) {
+        return {
+          ok: false,
+          message: `Minimum deposit for ${method.label} is ${formatRupees(minDep)}.`,
+        };
+      }
+      if (maxDep > 0 && cleanAmt > maxDep) {
+        return {
+          ok: false,
+          message: `Maximum deposit for ${method.label} is ${formatRupees(maxDep)}.`,
+        };
+      }
+      if (cleanTid.length < 5) {
+        return { ok: false, message: 'Please enter a valid Transaction / TID number (min 5 characters).' };
+      }
+
+      const providerLabel = method.label;
+      const now = Date.now();
+      const ts = formatNowTimestamp();
+      const reqId = `dep-${now}`;
+      const newReq: DepositRequest = {
+        id: reqId,
+        amount: cleanAmt,
+        provider: method.id,
+        providerLabel,
+        tid: cleanTid,
+        senderName: cleanSenderName,
+        senderNumber: input.senderNumber?.trim() || undefined,
+        receivingAccount:
+          input.receivingAccount?.trim() ||
+          `${method.accountTitle} · ${method.accountNumber}`,
+        status: 'Pending',
+        createdAt: ts,
+      };
+
+      setState((prev) => {
+        const depAlert: AdminLiveAlert = {
+          id: `alert-dep-${now}`,
+          kind: 'new_deposit',
+          title: 'New Deposit Request',
+          detail: `${prev.profile.displayName} (@${prev.profile.username}) · ${formatRupees(cleanAmt)} via ${providerLabel} · TID ${cleanTid}`,
+          amount: cleanAmt,
+          username: prev.profile.username,
+          targetPage: 'deposits',
+          read: false,
+          timestamp: ts,
+        };
+        return {
+          ...prev,
+          depositRequests: [newReq, ...prev.depositRequests],
+          adminLiveAlerts: [depAlert, ...(prev.adminLiveAlerts ?? [])].slice(0, 50),
+          transactions: [
+            {
+              id: `tx-${reqId}`,
+              type: 'deposit',
+              title: `Deposit Request (${providerLabel})`,
+              detail: `${cleanSenderName ? `${cleanSenderName} · ` : ''}TID: ${cleanTid} · Waiting for admin approval`,
+              amountLabel: `+${formatRupees(cleanAmt)}`,
+              positive: true,
+              timestamp: ts,
+              method: 'Pending Approval',
+            },
+            ...prev.transactions,
+          ],
+          notifications: [
+            {
+              id: `notif-${reqId}`,
+              title: 'Deposit Request Submitted',
+              body: `${formatRupees(cleanAmt)} via ${providerLabel} (TID: ${cleanTid}) is pending admin approval.`,
+              time: 'Just now',
+              read: false,
+              targetScreen: 'deposit',
+            },
+            ...prev.notifications,
+          ],
+        };
+      });
+
+      const msg = `Deposit request submitted! Waiting for admin approval.`;
+      showToast(msg, 'info');
+      return { ok: true, message: msg };
+    },
+    [
+      showToast,
+      openAuthPrompt,
+      sessionUsername,
+      state.adminSettings.depositsEnabled,
+      state.adminSettings.maxDeposit,
+      state.adminSettings.minDeposit,
+      state.depositAccounts,
+    ]
+  );
+
+  const approveDepositRequest = useCallback(
+    (id: string) => {
+      let approvedAmt = 0;
+      let approvedProvider = '';
+      setState((prev) => {
+        const target = prev.depositRequests.find((r) => r.id === id);
+        if (!target || target.status !== 'Pending') return prev;
+        approvedAmt = target.amount;
+        approvedProvider = target.providerLabel;
+
+        return {
+          ...prev,
+          walletBalance: prev.walletBalance + target.amount,
+          depositRequests: prev.depositRequests.map((r) =>
+            r.id === id ? { ...r, status: 'Approved', reviewedAt: formatNowTimestamp() } : r
+          ),
+          transactions: prev.transactions.map((tx) =>
+            tx.id === `tx-${id}`
+              ? {
+                  ...tx,
+                  title: `Deposit Approved (${target.providerLabel})`,
+                  detail: `TID: ${target.tid} · Added to EggBazaar Wallet`,
+                  method: target.providerLabel,
+                }
+              : tx
+          ),
+          notifications: [
+            {
+              id: `notif-app-${Date.now()}`,
+              title: 'Deposit Approved!',
+              body: `${formatRupees(target.amount)} from ${target.providerLabel} has been added to your EggBazaar Wallet.`,
+              time: 'Just now',
+              read: false,
+              targetScreen: 'deposit',
+            },
+            ...prev.notifications,
+          ],
+        };
+      });
+
+      if (approvedAmt > 0) {
+        showToast(
+          `Approved! ${formatRupees(approvedAmt)} (${approvedProvider}) added to wallet.`,
+          'success'
+        );
+      }
+    },
+    [showToast]
+  );
+
+  const rejectDepositRequest = useCallback(
+    (id: string) => {
+      setState((prev) => {
+        const target = prev.depositRequests.find((r) => r.id === id);
+        if (!target || target.status !== 'Pending') return prev;
+        return {
+          ...prev,
+          depositRequests: prev.depositRequests.map((r) =>
+            r.id === id ? { ...r, status: 'Rejected', reviewedAt: formatNowTimestamp() } : r
+          ),
+          transactions: prev.transactions.map((tx) =>
+            tx.id === `tx-${id}`
+              ? {
+                  ...tx,
+                  title: `Deposit Rejected (${target.providerLabel})`,
+                  detail: `TID: ${target.tid} · Rejected by admin`,
+                  method: 'Rejected',
+                }
+              : tx
+          ),
+        };
+      });
+      showToast('Deposit request rejected.', 'error');
+    },
+    [showToast]
+  );
+
+  const submitWithdrawalRequest = useCallback(
+    (input: {
+      amount: number;
+      provider: PayoutProvider;
+      accountTitle: string;
+      accountNumber: string;
+      bankName?: string;
+      saveAccount?: boolean;
+    }): PurchaseResult => {
+      if (!sessionUsername) {
+        const msg = 'Please log in or sign up first to request a withdrawal.';
+        openAuthPrompt('withdraw earnings');
+        showToast(msg, 'info');
+        return { ok: false, message: msg };
+      }
+      if (state.adminSettings.withdrawalsEnabled === false) {
+        return { ok: false, message: 'Withdrawals are temporarily paused by admin.' };
+      }
+      const cleanAmt = Math.floor(input.amount);
+      const minWd = state.adminSettings.minWithdraw ?? 100;
+      const maxWd = state.adminSettings.maxWithdraw ?? 500000;
+      const accountTitle = input.accountTitle.trim();
+      const accountNumber = input.accountNumber.trim();
+      const bankName = input.bankName?.trim();
+
+      if (cleanAmt < minWd) {
+        return { ok: false, message: `Minimum withdrawal amount is ${formatRupees(minWd)}.` };
+      }
+      if (maxWd > 0 && cleanAmt > maxWd) {
+        return { ok: false, message: `Maximum withdrawal amount is ${formatRupees(maxWd)}.` };
+      }
+      if (cleanAmt > state.walletBalance) {
+        return { ok: false, message: 'Amount exceeds your available EggBazaar Wallet balance.' };
+      }
+      if (accountTitle.length < 2) {
+        return { ok: false, message: 'Please enter the account holder name.' };
+      }
+      if (input.provider === 'bank' && (!bankName || bankName.length < 2)) {
+        return { ok: false, message: 'Please enter your bank name.' };
+      }
+      if (accountNumber.replace(/[^0-9a-zA-Z]/g, '').length < 8) {
+        return { ok: false, message: 'Please enter a valid account number or IBAN.' };
+      }
+
+      const meta = PAYOUT_PROVIDERS.find((p) => p.id === input.provider);
+      const providerLabel =
+        input.provider === 'bank' && bankName ? bankName : meta?.label ?? 'Account';
+
+      const feePct = state.adminSettings.withdrawFeePercent ?? 0;
+      const fee = Math.round((cleanAmt * feePct) / 100);
+      const netAmount = Math.max(0, cleanAmt - fee);
+
+      const now = Date.now();
+      const ts = formatNowTimestamp();
+      const reqId = `wd-${now}`;
+      const newReq: WithdrawalRequest = {
+        id: reqId,
+        amount: cleanAmt,
+        fee,
+        netAmount,
+        provider: input.provider,
+        providerLabel,
+        accountTitle,
+        accountNumber,
+        bankName: input.provider === 'bank' ? bankName : undefined,
+        source: 'wallet',
+        status: 'Pending',
+        createdAt: ts,
+      };
+
+      setState((prev) => {
+        const alreadySaved = prev.payoutAccounts.some(
+          (a) =>
+            a.provider === input.provider &&
+            a.accountNumber.toLowerCase() === accountNumber.toLowerCase()
+        );
+        const nextAccounts =
+          input.saveAccount && !alreadySaved
+            ? [
+                {
+                  id: `acct-${now}`,
+                  provider: input.provider,
+                  providerLabel,
+                  accountTitle,
+                  accountNumber,
+                  bankName: input.provider === 'bank' ? bankName : undefined,
+                  createdAt: formatTodayLabel(),
+                },
+                ...prev.payoutAccounts,
+              ]
+            : prev.payoutAccounts;
+
+        const wdAlert: AdminLiveAlert = {
+          id: `alert-wd-${now}`,
+          kind: 'new_withdrawal',
+          title: 'New Withdrawal Request',
+          detail: `${prev.profile.displayName} (@${prev.profile.username}) · ${formatRupees(cleanAmt)} to ${providerLabel} (${accountNumber})`,
+          amount: cleanAmt,
+          username: prev.profile.username,
+          targetPage: 'withdrawals',
+          read: false,
+          timestamp: ts,
+        };
+
+        return {
+          ...prev,
+          walletBalance: prev.walletBalance - cleanAmt,
+          payoutAccounts: nextAccounts,
+          withdrawalRequests: [newReq, ...prev.withdrawalRequests],
+          adminLiveAlerts: [wdAlert, ...(prev.adminLiveAlerts ?? [])].slice(0, 50),
+          transactions: [
+            {
+              id: `tx-${reqId}`,
+              type: 'withdrawal',
+              title: `Withdrawal Request (${providerLabel})`,
+              detail: `${accountTitle} · ${accountNumber} · Waiting for admin approval`,
+              amountLabel: `-${formatRupees(cleanAmt)}`,
+              positive: false,
+              timestamp: ts,
+              method: 'Pending Approval',
+            },
+            ...prev.transactions,
+          ],
+          notifications: [
+            {
+              id: `notif-${reqId}`,
+              title: 'Withdrawal Request Submitted',
+              body: `${formatRupees(cleanAmt)} to ${providerLabel} (${accountNumber}) is pending admin approval.`,
+              time: 'Just now',
+              read: false,
+              targetScreen: 'withdraw',
+            },
+            ...prev.notifications,
+          ],
+        };
+      });
+
+      const msg = 'Withdrawal request submitted! Waiting for admin approval.';
+      showToast(msg, 'info');
+      return { ok: true, message: msg };
+    },
+    [
+      openAuthPrompt,
+      sessionUsername,
+      showToast,
+      state.adminSettings.maxWithdraw,
+      state.adminSettings.minWithdraw,
+      state.adminSettings.withdrawFeePercent,
+      state.adminSettings.withdrawalsEnabled,
+      state.walletBalance,
+    ]
+  );
+
+  const approveWithdrawalRequest = useCallback(
+    (id: string) => {
+      let approvedAmt = 0;
+      let label = '';
+      setState((prev) => {
+        const target = prev.withdrawalRequests.find((r) => r.id === id);
+        if (!target || target.status !== 'Pending') return prev;
+        approvedAmt = target.amount;
+        label = target.providerLabel;
+
+        return {
+          ...prev,
+          totalWithdrawn: prev.totalWithdrawn + target.amount,
+          withdrawalRequests: prev.withdrawalRequests.map((r) =>
+            r.id === id ? { ...r, status: 'Approved', reviewedAt: formatNowTimestamp() } : r
+          ),
+          transactions: prev.transactions.map((tx) =>
+            tx.id === `tx-${id}`
+              ? {
+                  ...tx,
+                  title: `Withdrawal Paid (${target.providerLabel})`,
+                  detail: `Sent to ${target.accountTitle} · ${target.accountNumber}`,
+                  method: target.providerLabel,
+                }
+              : tx
+          ),
+          notifications: [
+            {
+              id: `notif-wd-${Date.now()}`,
+              title: 'Withdrawal Approved & Sent!',
+              body: `${formatRupees(target.amount)} has been paid to ${target.providerLabel} (${target.accountNumber}).`,
+              time: 'Just now',
+              read: false,
+              targetScreen: 'withdraw',
+            },
+            ...prev.notifications,
+          ],
+        };
+      });
+
+      if (approvedAmt > 0) {
+        showToast(
+          `Approved! ${formatRupees(approvedAmt)} payout marked paid to ${label}.`,
+          'success'
+        );
+      }
+    },
+    [showToast]
+  );
+
+  const rejectWithdrawalRequest = useCallback(
+    (id: string) => {
+      let refunded = 0;
+      setState((prev) => {
+        const target = prev.withdrawalRequests.find((r) => r.id === id);
+        if (!target || target.status !== 'Pending') return prev;
+        refunded = target.amount;
+
+        return {
+          ...prev,
+          walletBalance: prev.walletBalance + target.amount,
+          withdrawalRequests: prev.withdrawalRequests.map((r) =>
+            r.id === id ? { ...r, status: 'Rejected', reviewedAt: formatNowTimestamp() } : r
+          ),
+          transactions: prev.transactions.map((tx) =>
+            tx.id === `tx-${id}`
+              ? {
+                  ...tx,
+                  title: `Withdrawal Rejected (${target.providerLabel})`,
+                  detail: `Refunded back to EggBazaar Wallet`,
+                  method: 'Refunded',
+                }
+              : tx
+          ),
+        };
+      });
+      if (refunded > 0) {
+        showToast(`Request rejected. ${formatRupees(refunded)} refunded to wallet.`, 'info');
+      }
+    },
+    [showToast]
+  );
+
+  const requestWithdrawal = useCallback(
+    (amount: number, methodLabel: string): PurchaseResult => {
+      const cleanAmt = Math.floor(amount);
+      if (cleanAmt < 100) {
+        const msg = 'Minimum withdrawal is Rs. 100.';
+        showToast(msg, 'error');
+        return { ok: false, message: msg };
+      }
+      if (cleanAmt > state.walletBalance) {
+        const msg = 'Amount exceeds your available wallet balance.';
+        showToast(msg, 'error');
+        return { ok: false, message: msg };
+      }
+
+      setState((prev) => {
+        const tx: FarmTransaction = {
+          id: `tx-${Date.now()}`,
+          type: 'withdrawal',
+          title: 'Wallet Withdrawal',
+          detail: `Payout requested to ${methodLabel}`,
+          amountLabel: `-${formatRupees(cleanAmt)}`,
+          positive: false,
+          timestamp: formatNowTimestamp(),
+          method: methodLabel,
+        };
+
+        return {
+          ...prev,
+          walletBalance: prev.walletBalance - cleanAmt,
+          totalWithdrawn: prev.totalWithdrawn + cleanAmt,
+          transactions: [tx, ...prev.transactions],
+        };
+      });
+
+      const msg = `Withdrew ${formatRupees(cleanAmt)} to ${methodLabel}.`;
+      showToast(msg, 'success');
+      return { ok: true, message: msg };
+    },
+    [showToast, state.walletBalance]
+  );
+
+  const topUpWallet = useCallback(
+    (amount: number) => {
+      const cleanAmt = Math.max(100, Math.floor(amount));
+      setState((prev) => {
+        const tx: FarmTransaction = {
+          id: `tx-${Date.now()}`,
+          type: 'deposit',
+          title: 'Wallet Top-Up',
+          detail: 'Added funds to EggBazaar Wallet',
+          amountLabel: `+${formatRupees(cleanAmt)}`,
+          positive: true,
+          timestamp: formatNowTimestamp(),
+          method: 'EasyPaisa / JazzCash',
+        };
+
+        return {
+          ...prev,
+          walletBalance: prev.walletBalance + cleanAmt,
+          transactions: [tx, ...prev.transactions],
+        };
+      });
+      showToast(`Added ${formatRupees(cleanAmt)} to your EggBazaar Wallet.`, 'success');
+    },
+    [showToast]
+  );
+
+  const markAllNotificationsRead = useCallback(() => {
+    setState((prev) => ({
+      ...prev,
+      notifications: prev.notifications.map((n) => ({ ...n, read: true })),
+    }));
+  }, []);
+
+  const markNotificationRead = useCallback((id: string) => {
+    setState((prev) => ({
+      ...prev,
+      notifications: prev.notifications.map((n) => (n.id === id ? { ...n, read: true } : n)),
+    }));
+  }, []);
+
+  const updateProfile = useCallback(
+    (input: { displayName: string; email?: string; phone?: string; bio?: string }): AuthResult => {
+      const displayName = input.displayName.trim();
+      const email = input.email?.trim().toLowerCase() ?? '';
+      const phone = input.phone?.trim() ?? '';
+      const bio = input.bio?.trim() ?? '';
+
+      if (displayName.length < 2) {
+        return { ok: false, message: 'Display name must be at least 2 characters.' };
+      }
+      if (email && (!email.includes('@') || !email.includes('.'))) {
+        return { ok: false, message: 'Please enter a valid email address.' };
+      }
+
+      setState((prev) => ({
+        ...prev,
+        profile: {
+          ...prev.profile,
+          displayName,
+          email: email || prev.profile.email,
+          phone,
+          bio,
+        },
+      }));
+
+      setAccounts((prev) =>
+        prev.map((acc) =>
+          acc.username === (sessionUsername ?? state.profile.username)
+            ? {
+                ...acc,
+                displayName,
+                email: email || acc.email,
+              }
+            : acc
+        )
+      );
+
+      showToast('Profile details updated!', 'success');
+      return { ok: true, message: 'Profile saved successfully.' };
+    },
+    [sessionUsername, showToast, state.profile.username]
+  );
+
+  const changePassword = useCallback(
+    (input: {
+      currentPassword: string;
+      newPassword: string;
+      confirmPassword: string;
+    }): AuthResult => {
+      const targetUsername = sessionUsername ?? state.profile.username;
+      const account = accounts.find((a) => a.username === targetUsername);
+      if (!account) {
+        return { ok: false, message: 'Account not found. Please sign in again.' };
+      }
+      if (!input.currentPassword) {
+        return { ok: false, message: 'Please enter your current password.' };
+      }
+      if (account.passwordHash !== encodeLocalPass(input.currentPassword)) {
+        return { ok: false, message: 'Your current password is incorrect.' };
+      }
+      if (input.newPassword.length < 6) {
+        return { ok: false, message: 'New password must be at least 6 characters.' };
+      }
+      if (input.newPassword !== input.confirmPassword) {
+        return { ok: false, message: 'New password and confirmation do not match.' };
+      }
+
+      const nextHash = encodeLocalPass(input.newPassword);
+      setAccounts((prev) =>
+        prev.map((a) => (a.username === targetUsername ? { ...a, passwordHash: nextHash } : a))
+      );
+
+      showToast('Password updated securely!', 'success');
+      return { ok: true, message: 'Password updated successfully.' };
+    },
+    [accounts, sessionUsername, showToast, state.profile.username]
+  );
+
+  const updatePreferences = useCallback(
+    (patch: Partial<AccountPreferences>) => {
+      setState((prev) => ({
+        ...prev,
+        preferences: {
+          ...prev.preferences,
+          ...patch,
+        },
+      }));
+      showToast('Account preference saved.', 'info');
+    },
+    [showToast]
+  );
+
+  const updateMarketPricing = useCallback(
+    (input: {
+      henUnitPrice: number;
+      eggRate: number;
+      desiHenUnitPrice?: number;
+      desiEggRate?: number;
+      referralBonusEggs: number;
+    }): AuthResult => {
+      const henPrice = Math.floor(input.henUnitPrice);
+      const eggRate = Math.floor(input.eggRate);
+      const desiHenPrice = Math.floor(input.desiHenUnitPrice ?? state.desiHenUnitPrice);
+      const desiEggRate = Math.floor(input.desiEggRate ?? state.desiEggRate);
+      const bonus = Math.floor(input.referralBonusEggs);
+
+      if (henPrice < 50 || desiHenPrice < 50) {
+        return { ok: false, message: 'Hen prices must be at least Rs. 50.' };
+      }
+      if (eggRate < 1 || desiEggRate < 1) {
+        return { ok: false, message: 'Egg rates must be at least Rs. 1.' };
+      }
+      if (bonus < 0) {
+        return { ok: false, message: 'Referral bonus cannot be negative.' };
+      }
+
+      setState((prev) => ({
+        ...prev,
+        henUnitPrice: henPrice,
+        eggRate,
+        desiHenUnitPrice: desiHenPrice,
+        desiEggRate,
+        pricingVersion: PRICING_VERSION,
+        adminSettings: {
+          ...prev.adminSettings,
+          referralBonusEggs: bonus,
+        },
+      }));
+      showToast(
+        `Rates updated: Farmi ${formatRupees(henPrice)}/${formatRupees(eggRate)} · Desi ${formatRupees(desiHenPrice)}/${formatRupees(desiEggRate)}.`,
+        'success'
+      );
+      return { ok: true, message: 'Live Farmi & Desi market rates updated across EggBazaar.' };
+    },
+    [showToast, state.desiEggRate, state.desiHenUnitPrice]
+  );
+
+  const updateDepositAccount = useCallback(
+    (account: DepositAccountConfig): AuthResult => {
+      if (account.label.trim().length < 2) {
+        return { ok: false, message: 'Method name is required.' };
+      }
+      if (account.accountTitle.trim().length < 2) {
+        return { ok: false, message: 'Account holder name is required.' };
+      }
+      if (account.accountNumber.trim().length < 5) {
+        return { ok: false, message: 'Please enter a valid account or mobile number.' };
+      }
+      const cleanMin = Math.max(1, Math.floor(account.minAmount ?? 100));
+      const cleanMax = Math.max(cleanMin, Math.floor(account.maxAmount ?? 100000));
+
+      setState((prev) => {
+        const old = prev.depositAccounts.find((a) => a.id === account.id);
+        const updatedMethod: DepositAccountConfig = {
+          ...account,
+          label: account.label.trim(),
+          accountTitle: account.accountTitle.trim(),
+          accountNumber: account.accountNumber.trim(),
+          bankName: account.bankName?.trim() || undefined,
+          tillLabel: account.tillLabel.trim() || 'Till ID / IBAN',
+          tillValue: account.tillValue.trim() || account.accountNumber.trim(),
+          instructions: account.instructions.trim() || 'Send payment and submit your TID.',
+          minAmount: cleanMin,
+          maxAmount: cleanMax,
+          enabled: account.enabled ?? true,
+        };
+        const actor =
+          prev.adminAccounts.find((a) => a.id === activeAdminId) ??
+          prev.adminAccounts[0] ??
+          INITIAL_FARM_STATE.adminAccounts[0];
+        return {
+          ...prev,
+          depositAccounts: prev.depositAccounts.map((a) =>
+            a.id === account.id ? updatedMethod : a
+          ),
+          auditLogs: [
+            {
+              id: `aud-${Date.now()}-${Math.floor(Math.random() * 99)}`,
+              actorName: actor.name,
+              actorEmail: actor.email,
+              actorRole: actor.role,
+              timestamp: formatNowTimestamp(),
+              action: 'UPDATE_PAYMENT_METHOD',
+              targetType: 'payment_method',
+              targetId: account.id,
+              targetLabel: updatedMethod.label,
+              oldValue: old ? `${old.label} (${old.accountNumber}) · ${old.enabled === false ? 'Disabled' : 'Enabled'}` : '—',
+              newValue: `${updatedMethod.label} (${updatedMethod.accountNumber}) · ${updatedMethod.enabled === false ? 'Disabled' : 'Enabled'}`,
+              reason: 'Updated payment method live on Deposit page',
+            },
+            ...prev.auditLogs,
+          ],
+        };
+      });
+      showToast(`${account.label} updated & live on Deposit page!`, 'success');
+      return { ok: true, message: `${account.label} details are now live on Deposit page.` };
+    },
+    [activeAdminId, showToast]
+  );
+
+  const updateAdminSettings = useCallback(
+    (patch: Partial<AdminSettings>) => {
+      setState((prev) => ({
+        ...prev,
+        adminSettings: {
+          ...prev.adminSettings,
+          ...patch,
+        },
+      }));
+      showToast('Admin setting saved.', 'info');
+    },
+    [showToast]
+  );
+
+  const adminAdjustUserWallet = useCallback(
+    (input: {
+      targetId: string;
+      isCurrentUser: boolean;
+      delta: number;
+      reason: string;
+    }): AuthResult => {
+      const cleanDelta = Math.trunc(input.delta);
+      if (!cleanDelta || cleanDelta === 0) {
+        return { ok: false, message: 'Enter a non-zero PKR amount to credit or debit.' };
+      }
+      const cleanReason = input.reason.trim() || 'Admin balance adjustment';
+
+      if (input.isCurrentUser) {
+        if (state.walletBalance + cleanDelta < 0) {
+          return { ok: false, message: 'Wallet balance cannot go below Rs. 0.' };
+        }
+        setState((prev) => ({
+          ...prev,
+          walletBalance: Math.max(0, prev.walletBalance + cleanDelta),
+          transactions: [
+            {
+              id: `tx-adm-${Date.now()}`,
+              type: cleanDelta > 0 ? 'deposit' : 'withdrawal',
+              title: cleanDelta > 0 ? 'Admin Wallet Credit' : 'Admin Wallet Debit',
+              detail: cleanReason,
+              amountLabel: `${cleanDelta > 0 ? '+' : '-'}${formatRupees(Math.abs(cleanDelta))}`,
+              positive: cleanDelta > 0,
+              timestamp: formatNowTimestamp(),
+              method: 'Admin Panel',
+            },
+            ...prev.transactions,
+          ],
+          notifications: [
+            {
+              id: `notif-adm-${Date.now()}`,
+              title: cleanDelta > 0 ? 'Wallet Credited by Admin' : 'Wallet Adjusted by Admin',
+              body: `${cleanDelta > 0 ? '+' : '-'}${formatRupees(Math.abs(cleanDelta))} · ${cleanReason}`,
+              time: 'Just now',
+              read: false,
+              targetScreen: 'transactions',
+            },
+            ...prev.notifications,
+          ],
+        }));
+      } else {
+        setState((prev) => ({
+          ...prev,
+          adminUsers: prev.adminUsers.map((u) =>
+            u.id === input.targetId
+              ? { ...u, walletBalance: Math.max(0, u.walletBalance + cleanDelta) }
+              : u
+          ),
+        }));
+      }
+
+      showToast(
+        `Wallet ${cleanDelta > 0 ? 'credited' : 'debited'} ${formatRupees(Math.abs(cleanDelta))}.`,
+        'success'
+      );
+      return { ok: true, message: 'Wallet balance updated.' };
+    },
+    [showToast, state.walletBalance]
+  );
+
+  const adminGiftEggs = useCallback(
+    (input: { targetId: string; isCurrentUser: boolean; eggs: number }): AuthResult => {
+      const qty = Math.floor(input.eggs);
+      if (qty < 1) {
+        return { ok: false, message: 'Enter at least 1 egg to add.' };
+      }
+
+      if (input.isCurrentUser) {
+        setState((prev) => ({
+          ...prev,
+          pendingEggs: prev.pendingEggs + qty,
+          transactions: [
+            {
+              id: `tx-egg-adm-${Date.now()}`,
+              type: 'harvest',
+              title: 'Admin Bonus Eggs',
+              detail: `+${qty} bonus ${qty === 1 ? 'egg' : 'eggs'} gifted by Admin`,
+              amountLabel: `+${qty} Eggs`,
+              positive: true,
+              timestamp: formatNowTimestamp(),
+              method: 'Admin Panel',
+            },
+            ...prev.transactions,
+          ],
+        }));
+      } else {
+        setState((prev) => ({
+          ...prev,
+          adminUsers: prev.adminUsers.map((u) =>
+            u.id === input.targetId ? { ...u, eggsCollected: u.eggsCollected + qty } : u
+          ),
+        }));
+      }
+
+      showToast(`Added ${qty} bonus ${qty === 1 ? 'egg' : 'eggs'}!`, 'success');
+      return { ok: true, message: 'Eggs added successfully.' };
+    },
+    [showToast]
+  );
+
+  const adminToggleUserStatus = useCallback(
+    (userId: string) => {
+      setState((prev) => ({
+        ...prev,
+        adminUsers: prev.adminUsers.map((u) =>
+          u.id === userId
+            ? { ...u, status: u.status === 'Active' ? 'Suspended' : 'Active' }
+            : u
+        ),
+      }));
+      showToast('User account status updated.', 'info');
+    },
+    [showToast]
+  );
+
+  const adminApproveDeposit = useCallback(
+    (id: string, isCurrentUser: boolean) => {
+      if (isCurrentUser) {
+        approveDepositRequest(id);
+        return;
+      }
+      setState((prev) => {
+        const target = prev.adminDeposits.find((d) => d.id === id);
+        if (!target || target.status !== 'Pending') return prev;
+        return {
+          ...prev,
+          adminDeposits: prev.adminDeposits.map((d) =>
+            d.id === id ? { ...d, status: 'Approved', reviewedAt: formatNowTimestamp() } : d
+          ),
+          adminUsers: prev.adminUsers.map((u) =>
+            u.username === target.username
+              ? { ...u, walletBalance: u.walletBalance + target.amount }
+              : u
+          ),
+        };
+      });
+      showToast('Deposit approved and credited to user wallet!', 'success');
+    },
+    [approveDepositRequest, showToast]
+  );
+
+  const adminRejectDeposit = useCallback(
+    (id: string, isCurrentUser: boolean) => {
+      if (isCurrentUser) {
+        rejectDepositRequest(id);
+        return;
+      }
+      setState((prev) => ({
+        ...prev,
+        adminDeposits: prev.adminDeposits.map((d) =>
+          d.id === id && d.status === 'Pending'
+            ? { ...d, status: 'Rejected', reviewedAt: formatNowTimestamp() }
+            : d
+        ),
+      }));
+      showToast('Deposit request rejected.', 'error');
+    },
+    [rejectDepositRequest, showToast]
+  );
+
+  const adminApproveWithdrawal = useCallback(
+    (id: string, isCurrentUser: boolean) => {
+      if (isCurrentUser) {
+        approveWithdrawalRequest(id);
+        return;
+      }
+      setState((prev) => {
+        const target = prev.adminWithdrawals.find((w) => w.id === id);
+        if (!target || target.status !== 'Pending') return prev;
+        return {
+          ...prev,
+          adminWithdrawals: prev.adminWithdrawals.map((w) =>
+            w.id === id ? { ...w, status: 'Approved', reviewedAt: formatNowTimestamp() } : w
+          ),
+          adminUsers: prev.adminUsers.map((u) =>
+            u.username === target.username
+              ? { ...u, totalWithdrawn: u.totalWithdrawn + target.amount }
+              : u
+          ),
+        };
+      });
+      showToast('Withdrawal marked as paid!', 'success');
+    },
+    [approveWithdrawalRequest, showToast]
+  );
+
+  const adminRejectWithdrawal = useCallback(
+    (id: string, isCurrentUser: boolean) => {
+      if (isCurrentUser) {
+        rejectWithdrawalRequest(id);
+        return;
+      }
+      setState((prev) => {
+        const target = prev.adminWithdrawals.find((w) => w.id === id);
+        if (!target || target.status !== 'Pending') return prev;
+        return {
+          ...prev,
+          adminWithdrawals: prev.adminWithdrawals.map((w) =>
+            w.id === id ? { ...w, status: 'Rejected', reviewedAt: formatNowTimestamp() } : w
+          ),
+          adminUsers: prev.adminUsers.map((u) =>
+            u.username === target.username
+              ? { ...u, walletBalance: u.walletBalance + target.amount }
+              : u
+          ),
+        };
+      });
+      showToast('Withdrawal rejected & refunded to user wallet.', 'info');
+    },
+    [rejectWithdrawalRequest, showToast]
+  );
+
+  const activeAdmin = useMemo<AdminAccount>(() => {
+    return (
+      state.adminAccounts.find((a) => a.id === activeAdminId) ??
+      state.adminAccounts[0] ??
+      INITIAL_FARM_STATE.adminAccounts[0]
+    );
+  }, [activeAdminId, state.adminAccounts]);
+
+  const makeAudit = useCallback(
+    (
+      entry: Omit<AuditLogEntry, 'id' | 'timestamp' | 'actorName' | 'actorEmail' | 'actorRole'>
+    ): AuditLogEntry => ({
+      ...entry,
+      id: `aud-${Date.now()}-${Math.floor(Math.random() * 99)}`,
+      actorName: activeAdmin.name,
+      actorEmail: activeAdmin.email,
+      actorRole: activeAdmin.role,
+      timestamp: formatNowTimestamp(),
+    }),
+    [activeAdmin]
+  );
+
+  const logAdminAction = useCallback(
+    (entry: Omit<AuditLogEntry, 'id' | 'timestamp' | 'actorName' | 'actorEmail' | 'actorRole'>) => {
+      setState((prev) => ({
+        ...prev,
+        auditLogs: [makeAudit(entry), ...prev.auditLogs],
+      }));
+    },
+    [makeAudit]
+  );
+
+  const addDepositAccount = useCallback(
+    (account: Omit<DepositAccountConfig, 'id'>): AuthResult => {
+      if (account.label.trim().length < 2 || account.accountTitle.trim().length < 2) {
+        return { ok: false, message: 'Method name and account title are required.' };
+      }
+      if (account.accountNumber.trim().length < 5) {
+        return { ok: false, message: 'Enter a valid account or mobile number.' };
+      }
+      const cleanMin = Math.max(1, Math.floor(account.minAmount ?? 100));
+      const cleanMax = Math.max(cleanMin, Math.floor(account.maxAmount ?? 100000));
+      const newId = `pm-${Date.now()}`;
+      const newMethod: DepositAccountConfig = {
+        ...account,
+        id: newId,
+        label: account.label.trim(),
+        accountTitle: account.accountTitle.trim(),
+        accountNumber: account.accountNumber.trim(),
+        bankName: account.bankName?.trim() || undefined,
+        tillLabel: account.tillLabel.trim() || 'Till ID / IBAN',
+        tillValue: account.tillValue.trim() || account.accountNumber.trim(),
+        instructions: account.instructions.trim() || 'Send payment and submit your TID.',
+        minAmount: cleanMin,
+        maxAmount: cleanMax,
+        enabled: account.enabled ?? true,
+      };
+      setState((prev) => ({
+        ...prev,
+        depositAccounts: [...prev.depositAccounts, newMethod],
+        auditLogs: [
+          makeAudit({
+            action: 'ADD_PAYMENT_METHOD',
+            targetType: 'payment_method',
+            targetId: newId,
+            targetLabel: newMethod.label,
+            oldValue: '—',
+            newValue: `${newMethod.label} (${newMethod.accountNumber})`,
+            reason: 'Added new payment method',
+          }),
+          ...prev.auditLogs,
+        ],
+      }));
+      showToast(`${newMethod.label} added & live on Deposit page!`, 'success');
+      return { ok: true, message: 'Payment method added.' };
+    },
+    [makeAudit, showToast]
+  );
+
+  const deleteDepositAccount = useCallback(
+    (id: string) => {
+      setState((prev) => {
+        const target = prev.depositAccounts.find((a) => a.id === id);
+        if (!target) return prev;
+        return {
+          ...prev,
+          depositAccounts: prev.depositAccounts.filter((a) => a.id !== id),
+          auditLogs: [
+            makeAudit({
+              action: 'DELETE_PAYMENT_METHOD',
+              targetType: 'payment_method',
+              targetId: id,
+              targetLabel: target.label,
+              oldValue: `${target.label} (${target.accountNumber})`,
+              newValue: 'Deleted',
+              reason: 'Removed payment method from admin panel',
+            }),
+            ...prev.auditLogs,
+          ],
+        };
+      });
+      showToast('Payment method removed.', 'info');
+    },
+    [makeAudit, showToast]
+  );
+
+  const adminBanUser = useCallback(
+    (input: {
+      targetId: string;
+      isCurrentUser: boolean;
+      reason: string;
+      instructions: string;
+    }): AuthResult => {
+      const reason = input.reason.trim();
+      if (reason.length < 4) {
+        return { ok: false, message: 'Please enter a ban reason (at least 4 characters).' };
+      }
+      const instructions =
+        input.instructions.trim() ||
+        'Submit a ban appeal ticket below or contact official EggBazaar support with your account details.';
+      const nowStr = formatNowTimestamp();
+
+      setState((prev) => {
+        if (input.isCurrentUser) {
+          return {
+            ...prev,
+            currentUserBan: {
+              banned: true,
+              reason,
+              instructions,
+              bannedAt: nowStr,
+              bannedBy: activeAdmin.email,
+            },
+            auditLogs: [
+              makeAudit({
+                action: 'BAN_USER',
+                targetType: 'user',
+                targetId: input.targetId,
+                targetLabel: prev.profile.username,
+                oldValue: 'Active',
+                newValue: 'Banned',
+                reason,
+              }),
+              ...prev.auditLogs,
+            ],
+          };
+        }
+        const target = prev.adminUsers.find((u) => u.id === input.targetId);
+        return {
+          ...prev,
+          adminUsers: prev.adminUsers.map((u) =>
+            u.id === input.targetId
+              ? { ...u, status: 'Banned', banReason: reason, banInstructions: instructions }
+              : u
+          ),
+          auditLogs: [
+            makeAudit({
+              action: 'BAN_USER',
+              targetType: 'user',
+              targetId: input.targetId,
+              targetLabel: target?.username ?? input.targetId,
+              oldValue: target?.status ?? 'Active',
+              newValue: 'Banned',
+              reason,
+            }),
+            ...prev.auditLogs,
+          ],
+        };
+      });
+      showToast('User banned with instructions displayed.', 'error');
+      return { ok: true, message: 'User banned.' };
+    },
+    [activeAdmin.email, makeAudit, showToast]
+  );
+
+  const adminUnbanUser = useCallback(
+    (input: { targetId: string; isCurrentUser: boolean; reason: string }): AuthResult => {
+      const reason = input.reason.trim() || 'Account restored after review';
+      setState((prev) => {
+        if (input.isCurrentUser) {
+          return {
+            ...prev,
+            currentUserBan: { banned: false, reason: '', instructions: '' },
+            auditLogs: [
+              makeAudit({
+                action: 'UNBAN_USER',
+                targetType: 'user',
+                targetId: input.targetId,
+                targetLabel: prev.profile.username,
+                oldValue: 'Banned',
+                newValue: 'Active',
+                reason,
+              }),
+              ...prev.auditLogs,
+            ],
+          };
+        }
+        const target = prev.adminUsers.find((u) => u.id === input.targetId);
+        return {
+          ...prev,
+          adminUsers: prev.adminUsers.map((u) =>
+            u.id === input.targetId
+              ? { ...u, status: 'Active', banReason: undefined, banInstructions: undefined }
+              : u
+          ),
+          auditLogs: [
+            makeAudit({
+              action: 'UNBAN_USER',
+              targetType: 'user',
+              targetId: input.targetId,
+              targetLabel: target?.username ?? input.targetId,
+              oldValue: target?.status ?? 'Banned',
+              newValue: 'Active',
+              reason,
+            }),
+            ...prev.auditLogs,
+          ],
+        };
+      });
+      showToast('User account unbanned and restored!', 'success');
+      return { ok: true, message: 'User unbanned.' };
+    },
+    [makeAudit, showToast]
+  );
+
+  const adminUpdateUserNote = useCallback(
+    (input: { targetId: string; isCurrentUser: boolean; note: string }) => {
+      setState((prev) => {
+        if (input.isCurrentUser) {
+          return { ...prev, currentUserNotes: input.note };
+        }
+        return {
+          ...prev,
+          adminUsers: prev.adminUsers.map((u) =>
+            u.id === input.targetId ? { ...u, notes: input.note } : u
+          ),
+        };
+      });
+      showToast('Admin note saved.', 'info');
+    },
+    [showToast]
+  );
+
+  const adminSendPersonalNotification = useCallback(
+    (input: { username: string; isCurrentUser: boolean; title: string; body: string }) => {
+      setState((prev) => ({
+        ...prev,
+        notifications: input.isCurrentUser
+          ? [
+              {
+                id: `notif-pers-${Date.now()}`,
+                title: input.title,
+                body: input.body,
+                time: 'Just now',
+                read: false,
+              },
+              ...prev.notifications,
+            ]
+          : prev.notifications,
+        auditLogs: [
+          makeAudit({
+            action: 'SEND_NOTIFICATION',
+            targetType: 'user',
+            targetId: input.username,
+            targetLabel: `@${input.username}`,
+            oldValue: '—',
+            newValue: input.title,
+            reason: input.body.slice(0, 80),
+          }),
+          ...prev.auditLogs,
+        ],
+      }));
+      showToast(`Notification sent to @${input.username}.`, 'success');
+    },
+    [makeAudit, showToast]
+  );
+
+  const adminSendPasswordReset = useCallback(
+    (email: string, username: string) => {
+      logAdminAction({
+        action: 'SEND_PASSWORD_RESET',
+        targetType: 'user',
+        targetId: username,
+        targetLabel: `@${username} (${email})`,
+        oldValue: '—',
+        newValue: 'Reset link triggered',
+        reason: 'Requested by admin (password never viewed or stored)',
+      });
+      showToast(`Password reset email queued for ${email}.`, 'info');
+    },
+    [logAdminAction, showToast]
+  );
+
+  const adminApproveDepositWithAudit = useCallback(
+    (id: string, isCurrentUser: boolean, note = 'Verified payment reference') => {
+      const cleanNote = note.trim() || 'Verified payment reference';
+      const now = formatNowTimestamp();
+
+      // Lookup in either list so a mismatched flag never blocks confirmation
+      const currentTarget = state.depositRequests.find((r) => r.id === id);
+      const adminTarget = state.adminDeposits.find((d) => d.id === id);
+      const resolvedCurrent = currentTarget
+        ? true
+        : adminTarget
+          ? false
+          : isCurrentUser;
+      const existing = resolvedCurrent ? currentTarget : adminTarget;
+
+      if (!existing) {
+        showToast('Deposit request not found.', 'error');
+        return;
+      }
+      if (existing.status !== 'Pending') {
+        showToast(`Deposit is already ${existing.status}.`, 'info');
+        return;
+      }
+
+      const targetUsername = resolvedCurrent
+        ? state.profile.username
+        : (adminTarget?.username ?? 'user');
+
+      setState((prev) => {
+        if (resolvedCurrent) {
+          const target = prev.depositRequests.find((r) => r.id === id);
+          if (!target || target.status !== 'Pending') return prev;
+          const ledger: LedgerEntry = {
+            id: `ldg-${Date.now()}`,
+            username: prev.profile.username,
+            type: 'deposit',
+            amount: target.amount,
+            balanceBefore: prev.walletBalance,
+            balanceAfter: prev.walletBalance + target.amount,
+            refId: target.tid,
+            note: `${target.providerLabel} deposit approved (${cleanNote})`,
+            createdBy: activeAdmin.email,
+            timestamp: now,
+          };
+          return {
+            ...prev,
+            walletBalance: prev.walletBalance + target.amount,
+            depositRequests: prev.depositRequests.map((r) =>
+              r.id === id ? { ...r, status: 'Approved', reviewedAt: now } : r
+            ),
+            transactions: prev.transactions.map((tx) =>
+              tx.id === `tx-${id}`
+                ? {
+                    ...tx,
+                    title: `Deposit Approved (${target.providerLabel})`,
+                    detail: `${target.senderName ? `${target.senderName} · ` : ''}TID: ${target.tid} · Added to EggBazaar Wallet`,
+                    method: target.providerLabel,
+                  }
+                : tx
+            ),
+            notifications: [
+              {
+                id: `notif-dep-${Date.now()}`,
+                title: 'Deposit Approved!',
+                body: `${formatRupees(target.amount)} via ${target.providerLabel} (TID: ${target.tid}) added to your wallet.`,
+                time: 'Just now',
+                read: false,
+                targetScreen: 'deposit',
+              },
+              ...prev.notifications,
+            ],
+            ledgerEntries: [ledger, ...prev.ledgerEntries],
+            auditLogs: [
+              makeAudit({
+                action: 'APPROVE_DEPOSIT',
+                targetType: 'deposit',
+                targetId: id,
+                targetLabel: `@${prev.profile.username} · ${formatRupees(target.amount)}`,
+                oldValue: 'Pending',
+                newValue: 'Approved',
+                reason: cleanNote,
+              }),
+              ...prev.auditLogs,
+            ],
+          };
+        }
+
+        const target = prev.adminDeposits.find((d) => d.id === id);
+        if (!target || target.status !== 'Pending') return prev;
+        const user = prev.adminUsers.find((u) => u.username === target.username);
+        const before = user?.walletBalance ?? 0;
+        const ledger: LedgerEntry = {
+          id: `ldg-${Date.now()}`,
+          username: target.username,
+          type: 'deposit',
+          amount: target.amount,
+          balanceBefore: before,
+          balanceAfter: before + target.amount,
+          refId: target.tid,
+          note: `${target.providerLabel} deposit approved (${cleanNote})`,
+          createdBy: activeAdmin.email,
+          timestamp: now,
+        };
+        return {
+          ...prev,
+          adminDeposits: prev.adminDeposits.map((d) =>
+            d.id === id ? { ...d, status: 'Approved', reviewedAt: now } : d
+          ),
+          adminUsers: prev.adminUsers.map((u) =>
+            u.username === target.username
+              ? {
+                  ...u,
+                  walletBalance: u.walletBalance + target.amount,
+                  totalDeposits: (u.totalDeposits ?? 0) + target.amount,
+                }
+              : u
+          ),
+          ledgerEntries: [ledger, ...prev.ledgerEntries],
+          auditLogs: [
+            makeAudit({
+              action: 'APPROVE_DEPOSIT',
+              targetType: 'deposit',
+              targetId: id,
+              targetLabel: `@${target.username} · ${formatRupees(target.amount)}`,
+              oldValue: 'Pending',
+              newValue: 'Approved',
+              reason: cleanNote,
+            }),
+            ...prev.auditLogs,
+          ],
+        };
+      });
+
+      showToast(
+        `Deposit approved! ${formatRupees(existing.amount)} credited to @${targetUsername}.`,
+        'success'
+      );
+    },
+    [
+      activeAdmin.email,
+      makeAudit,
+      showToast,
+      state.adminDeposits,
+      state.depositRequests,
+      state.profile.username,
+    ]
+  );
+
+  const adminRejectDepositWithReason = useCallback(
+    (id: string, isCurrentUser: boolean, reason: string) => {
+      const cleanReason = reason.trim() || 'Could not verify transaction ID';
+      const now = formatNowTimestamp();
+
+      const currentTarget = state.depositRequests.find((r) => r.id === id);
+      const adminTarget = state.adminDeposits.find((d) => d.id === id);
+      const resolvedCurrent = currentTarget
+        ? true
+        : adminTarget
+          ? false
+          : isCurrentUser;
+      const existing = resolvedCurrent ? currentTarget : adminTarget;
+
+      if (!existing) {
+        showToast('Deposit request not found.', 'error');
+        return;
+      }
+      if (existing.status !== 'Pending') {
+        showToast(`Deposit is already ${existing.status}.`, 'info');
+        return;
+      }
+
+      const targetUsername = resolvedCurrent
+        ? state.profile.username
+        : (adminTarget?.username ?? 'user');
+
+      setState((prev) => {
+        if (resolvedCurrent) {
+          const target = prev.depositRequests.find((r) => r.id === id);
+          if (!target || target.status !== 'Pending') return prev;
+          return {
+            ...prev,
+            depositRequests: prev.depositRequests.map((r) =>
+              r.id === id
+                ? {
+                    ...r,
+                    status: 'Rejected',
+                    rejectReason: cleanReason,
+                    reviewedAt: now,
+                  }
+                : r
+            ),
+            transactions: prev.transactions.map((tx) =>
+              tx.id === `tx-${id}`
+                ? {
+                    ...tx,
+                    title: `Deposit Rejected (${target.providerLabel})`,
+                    detail: `TID: ${target.tid} · Reason: ${cleanReason}`,
+                    method: 'Rejected',
+                  }
+                : tx
+            ),
+            notifications: [
+              {
+                id: `notif-deprej-${Date.now()}`,
+                title: `Deposit Rejected (${formatRupees(target.amount)})`,
+                body: `Reason: ${cleanReason}`,
+                time: 'Just now',
+                read: false,
+                targetScreen: 'deposit',
+              },
+              ...prev.notifications,
+            ],
+            auditLogs: [
+              makeAudit({
+                action: 'REJECT_DEPOSIT',
+                targetType: 'deposit',
+                targetId: id,
+                targetLabel: `@${prev.profile.username} · ${formatRupees(target.amount)}`,
+                oldValue: 'Pending',
+                newValue: 'Rejected',
+                reason: cleanReason,
+              }),
+              ...prev.auditLogs,
+            ],
+          };
+        }
+
+        const target = prev.adminDeposits.find((d) => d.id === id);
+        if (!target || target.status !== 'Pending') return prev;
+        return {
+          ...prev,
+          adminDeposits: prev.adminDeposits.map((d) =>
+            d.id === id
+              ? {
+                  ...d,
+                  status: 'Rejected',
+                  rejectReason: cleanReason,
+                  reviewedAt: now,
+                }
+              : d
+          ),
+          auditLogs: [
+            makeAudit({
+              action: 'REJECT_DEPOSIT',
+              targetType: 'deposit',
+              targetId: id,
+              targetLabel: `@${target.username} · ${formatRupees(target.amount)}`,
+              oldValue: 'Pending',
+              newValue: 'Rejected',
+              reason: cleanReason,
+            }),
+            ...prev.auditLogs,
+          ],
+        };
+      });
+
+      showToast(`Deposit rejected for @${targetUsername}.`, 'error');
+    },
+    [makeAudit, showToast, state.adminDeposits, state.depositRequests, state.profile.username]
+  );
+
+  const adminApproveWithdrawalWithRef = useCallback(
+    (id: string, isCurrentUser: boolean, payoutRef: string) => {
+      const cleanRef = payoutRef.trim() || `PAY-${String(Date.now()).slice(-6)}`;
+      const now = formatNowTimestamp();
+
+      const currentTarget = state.withdrawalRequests.find((r) => r.id === id);
+      const adminTarget = state.adminWithdrawals.find((w) => w.id === id);
+      const resolvedCurrent = currentTarget
+        ? true
+        : adminTarget
+          ? false
+          : isCurrentUser;
+      const existing = resolvedCurrent ? currentTarget : adminTarget;
+
+      if (!existing) {
+        showToast('Withdrawal request not found.', 'error');
+        return;
+      }
+      if (existing.status !== 'Pending') {
+        showToast(`Withdrawal is already ${existing.status}.`, 'info');
+        return;
+      }
+
+      const targetUsername = resolvedCurrent
+        ? state.profile.username
+        : (adminTarget?.username ?? 'user');
+
+      setState((prev) => {
+        if (resolvedCurrent) {
+          const target = prev.withdrawalRequests.find((r) => r.id === id);
+          if (!target || target.status !== 'Pending') return prev;
+          const ledger: LedgerEntry = {
+            id: `ldg-${Date.now()}`,
+            username: prev.profile.username,
+            type: 'withdrawal',
+            amount: -target.amount,
+            balanceBefore: prev.walletBalance + (target.source === 'egg-sale' ? 0 : target.amount),
+            balanceAfter: prev.walletBalance,
+            refId: cleanRef,
+            note: `${target.providerLabel} payout paid to ${target.accountNumber}`,
+            createdBy: activeAdmin.email,
+            timestamp: now,
+          };
+          return {
+            ...prev,
+            totalWithdrawn: prev.totalWithdrawn + target.amount,
+            withdrawalRequests: prev.withdrawalRequests.map((r) =>
+              r.id === id
+                ? { ...r, status: 'Approved', payoutRef: cleanRef, reviewedAt: now }
+                : r
+            ),
+            transactions: prev.transactions.map((tx) =>
+              tx.id === `tx-${id}`
+                ? {
+                    ...tx,
+                    title: `Withdrawal Paid (${target.providerLabel})`,
+                    detail: `Sent to ${target.accountTitle} · ${target.accountNumber} · Ref: ${cleanRef}`,
+                    method: target.providerLabel,
+                  }
+                : tx
+            ),
+            notifications: [
+              {
+                id: `notif-wdok-${Date.now()}`,
+                title: 'Withdrawal Paid!',
+                body: `${formatRupees(target.amount)} sent to ${target.providerLabel} (${target.accountNumber}) · Ref: ${cleanRef}.`,
+                time: 'Just now',
+                read: false,
+                targetScreen: 'withdraw',
+              },
+              ...prev.notifications,
+            ],
+            ledgerEntries: [ledger, ...prev.ledgerEntries],
+            auditLogs: [
+              makeAudit({
+                action: 'APPROVE_WITHDRAWAL',
+                targetType: 'withdrawal',
+                targetId: id,
+                targetLabel: `@${prev.profile.username} · ${formatRupees(target.amount)}`,
+                oldValue: 'Pending',
+                newValue: `Paid (${cleanRef})`,
+                reason: `Released to ${target.accountTitle} (${target.accountNumber})`,
+              }),
+              ...prev.auditLogs,
+            ],
+          };
+        }
+
+        const target = prev.adminWithdrawals.find((w) => w.id === id);
+        if (!target || target.status !== 'Pending') return prev;
+        const user = prev.adminUsers.find((u) => u.username === target.username);
+        const bal = user?.walletBalance ?? 0;
+        const ledger: LedgerEntry = {
+          id: `ldg-${Date.now()}`,
+          username: target.username,
+          type: 'withdrawal',
+          amount: -target.amount,
+          balanceBefore: bal + (target.source === 'egg-sale' ? 0 : target.amount),
+          balanceAfter: bal,
+          refId: cleanRef,
+          note: `${target.providerLabel} payout paid to ${target.accountNumber}`,
+          createdBy: activeAdmin.email,
+          timestamp: now,
+        };
+        return {
+          ...prev,
+          adminWithdrawals: prev.adminWithdrawals.map((w) =>
+            w.id === id
+              ? { ...w, status: 'Approved', payoutRef: cleanRef, reviewedAt: now }
+              : w
+          ),
+          adminUsers: prev.adminUsers.map((u) =>
+            u.username === target.username
+              ? { ...u, totalWithdrawn: u.totalWithdrawn + target.amount }
+              : u
+          ),
+          ledgerEntries: [ledger, ...prev.ledgerEntries],
+          auditLogs: [
+            makeAudit({
+              action: 'APPROVE_WITHDRAWAL',
+              targetType: 'withdrawal',
+              targetId: id,
+              targetLabel: `@${target.username} · ${formatRupees(target.amount)}`,
+              oldValue: 'Pending',
+              newValue: `Paid (${cleanRef})`,
+              reason: `Released to ${target.accountTitle} (${target.accountNumber})`,
+            }),
+            ...prev.auditLogs,
+          ],
+        };
+      });
+
+      showToast(
+        `Withdrawal marked Paid for @${targetUsername} (Ref: ${cleanRef}).`,
+        'success'
+      );
+    },
+    [
+      activeAdmin.email,
+      makeAudit,
+      showToast,
+      state.adminWithdrawals,
+      state.profile.username,
+      state.withdrawalRequests,
+    ]
+  );
+
+  const adminRejectWithdrawalWithReason = useCallback(
+    (id: string, isCurrentUser: boolean, reason: string) => {
+      const cleanReason = reason.trim() || 'Account title mismatch';
+      const now = formatNowTimestamp();
+
+      const currentTarget = state.withdrawalRequests.find((r) => r.id === id);
+      const adminTarget = state.adminWithdrawals.find((w) => w.id === id);
+      const resolvedCurrent = currentTarget
+        ? true
+        : adminTarget
+          ? false
+          : isCurrentUser;
+      const existing = resolvedCurrent ? currentTarget : adminTarget;
+
+      if (!existing) {
+        showToast('Withdrawal request not found.', 'error');
+        return;
+      }
+      if (existing.status !== 'Pending') {
+        showToast(`Withdrawal is already ${existing.status}.`, 'info');
+        return;
+      }
+
+      const targetUsername = resolvedCurrent
+        ? state.profile.username
+        : (adminTarget?.username ?? 'user');
+
+      setState((prev) => {
+        if (resolvedCurrent) {
+          const target = prev.withdrawalRequests.find((r) => r.id === id);
+          if (!target || target.status !== 'Pending') return prev;
+          const shouldRefund = target.source !== 'egg-sale';
+          const ledger: LedgerEntry = {
+            id: `ldg-${Date.now()}`,
+            username: prev.profile.username,
+            type: 'refund',
+            amount: shouldRefund ? target.amount : 0,
+            balanceBefore: prev.walletBalance,
+            balanceAfter: prev.walletBalance + (shouldRefund ? target.amount : 0),
+            refId: id,
+            note: `Withdrawal rejected (${cleanReason})`,
+            createdBy: activeAdmin.email,
+            timestamp: now,
+          };
+          return {
+            ...prev,
+            walletBalance: prev.walletBalance + (shouldRefund ? target.amount : 0),
+            withdrawalRequests: prev.withdrawalRequests.map((r) =>
+              r.id === id
+                ? {
+                    ...r,
+                    status: 'Rejected',
+                    rejectReason: cleanReason,
+                    reviewedAt: now,
+                  }
+                : r
+            ),
+            transactions: prev.transactions.map((tx) =>
+              tx.id === `tx-${id}`
+                ? {
+                    ...tx,
+                    title: `Withdrawal Rejected (${target.providerLabel})`,
+                    detail: `${shouldRefund ? 'Refunded to wallet · ' : ''}Reason: ${cleanReason}`,
+                    method: shouldRefund ? 'Refunded' : 'Rejected',
+                  }
+                : tx
+            ),
+            notifications: [
+              {
+                id: `notif-wdrej-${Date.now()}`,
+                title: `Withdrawal Rejected (${formatRupees(target.amount)})`,
+                body: `Reason: ${cleanReason}. ${shouldRefund ? 'Refunded to wallet.' : 'Please contact support.'}`,
+                time: 'Just now',
+                read: false,
+                targetScreen: 'withdraw',
+              },
+              ...prev.notifications,
+            ],
+            ledgerEntries: [ledger, ...prev.ledgerEntries],
+            auditLogs: [
+              makeAudit({
+                action: 'REJECT_WITHDRAWAL',
+                targetType: 'withdrawal',
+                targetId: id,
+                targetLabel: `@${prev.profile.username} · ${formatRupees(target.amount)}`,
+                oldValue: 'Pending',
+                newValue: shouldRefund ? 'Rejected & Refunded' : 'Rejected',
+                reason: cleanReason,
+              }),
+              ...prev.auditLogs,
+            ],
+          };
+        }
+
+        const target = prev.adminWithdrawals.find((w) => w.id === id);
+        if (!target || target.status !== 'Pending') return prev;
+        const user = prev.adminUsers.find((u) => u.username === target.username);
+        const before = user?.walletBalance ?? 0;
+        const ledger: LedgerEntry = {
+          id: `ldg-${Date.now()}`,
+          username: target.username,
+          type: 'refund',
+          amount: target.amount,
+          balanceBefore: before,
+          balanceAfter: before + target.amount,
+          refId: id,
+          note: `Withdrawal rejected & refunded (${cleanReason})`,
+          createdBy: activeAdmin.email,
+          timestamp: now,
+        };
+        return {
+          ...prev,
+          adminWithdrawals: prev.adminWithdrawals.map((w) =>
+            w.id === id
+              ? {
+                  ...w,
+                  status: 'Rejected',
+                  rejectReason: cleanReason,
+                  reviewedAt: now,
+                }
+              : w
+          ),
+          adminUsers: prev.adminUsers.map((u) =>
+            u.username === target.username
+              ? { ...u, walletBalance: u.walletBalance + target.amount }
+              : u
+          ),
+          ledgerEntries: [ledger, ...prev.ledgerEntries],
+          auditLogs: [
+            makeAudit({
+              action: 'REJECT_WITHDRAWAL',
+              targetType: 'withdrawal',
+              targetId: id,
+              targetLabel: `@${target.username} · ${formatRupees(target.amount)}`,
+              oldValue: 'Pending',
+              newValue: 'Rejected & Refunded',
+              reason: cleanReason,
+            }),
+            ...prev.auditLogs,
+          ],
+        };
+      });
+
+      showToast(
+        `Withdrawal rejected & refunded for @${targetUsername}.`,
+        'info'
+      );
+    },
+    [
+      activeAdmin.email,
+      makeAudit,
+      showToast,
+      state.adminWithdrawals,
+      state.profile.username,
+      state.withdrawalRequests,
+    ]
+  );
+
+  const adminSaveHenCatalogItem = useCallback(
+    (item: HenCatalogItem) => {
+      setState((prev) => {
+        const exists = prev.henCatalog.some((c) => c.id === item.id);
+        const nextCatalog = exists
+          ? prev.henCatalog.map((c) => (c.id === item.id ? item : c))
+          : [...prev.henCatalog, item];
+        return {
+          ...prev,
+          henCatalog: nextCatalog,
+          henUnitPrice: item.breed === 'farmi' && item.id === 'cat-farmi' ? item.price : prev.henUnitPrice,
+          desiHenUnitPrice:
+            item.breed === 'desi' && item.id === 'cat-desi' ? item.price : prev.desiHenUnitPrice,
+          auditLogs: [
+            makeAudit({
+              action: exists ? 'UPDATE_HEN_PLAN' : 'CREATE_HEN_PLAN',
+              targetType: 'hen_plan',
+              targetId: item.id,
+              targetLabel: item.name,
+              oldValue: exists ? 'Previous plan' : '—',
+              newValue: `${formatRupees(item.price)} · ${item.dailyEggRate}/day · ${item.durationDays}d`,
+              reason: 'Updated via Hens catalog manager',
+            }),
+            ...prev.auditLogs,
+          ],
+        };
+      });
+      showToast(`${item.name} saved!`, 'success');
+    },
+    [makeAudit, showToast]
+  );
+
+  const adminToggleHenCatalogItem = useCallback(
+    (id: string) => {
+      setState((prev) => {
+        const target = prev.henCatalog.find((c) => c.id === id);
+        if (!target) return prev;
+        const nextEnabled = !target.enabled;
+        return {
+          ...prev,
+          henCatalog: prev.henCatalog.map((c) =>
+            c.id === id ? { ...c, enabled: nextEnabled } : c
+          ),
+          auditLogs: [
+            makeAudit({
+              action: nextEnabled ? 'ENABLE_HEN_PLAN' : 'DISABLE_HEN_PLAN',
+              targetType: 'hen_plan',
+              targetId: id,
+              targetLabel: target.name,
+              oldValue: target.enabled ? 'Enabled' : 'Disabled',
+              newValue: nextEnabled ? 'Enabled' : 'Disabled',
+              reason: 'Toggled availability',
+            }),
+            ...prev.auditLogs,
+          ],
+        };
+      });
+      showToast('Hen plan availability updated.', 'info');
+    },
+    [makeAudit, showToast]
+  );
+
+  const adminSaveReferralLevels = useCallback(
+    (levels: ReferralLevelConfig[], reason: string) => {
+      setState((prev) => ({
+        ...prev,
+        referralLevels: levels,
+        auditLogs: [
+          makeAudit({
+            action: 'UPDATE_REFERRAL_LEVELS',
+            targetType: 'referral',
+            targetId: 'levels',
+            targetLabel: `${levels.length} Referral Levels`,
+            oldValue: `${prev.referralLevels.length} levels`,
+            newValue: levels.map((l) => `L${l.level}:${l.commissionPercent}%/${l.freeEggs}e`).join(', '),
+            reason: reason || 'Updated multi-level reward config',
+          }),
+          ...prev.auditLogs,
+        ],
+      }));
+      showToast('Referral levels & rewards updated!', 'success');
+    },
+    [makeAudit, showToast]
+  );
+
+  const adminCreateAnnouncement = useCallback(
+    (input: Omit<AnnouncementItem, 'id' | 'createdAt' | 'createdBy'>) => {
+      const nowStr = formatNowTimestamp();
+      const item: AnnouncementItem = {
+        ...input,
+        id: `ann-${Date.now()}`,
+        createdAt: nowStr,
+        createdBy: activeAdmin.email,
+      };
+      setState((prev) => ({
+        ...prev,
+        announcements: [item, ...prev.announcements],
+        notifications:
+          input.targetUsernames === 'all' || input.targetUsernames.includes(prev.profile.username)
+            ? [
+                {
+                  id: `notif-ann-${Date.now()}`,
+                  title: input.title,
+                  body: input.message,
+                  time: 'Just now',
+                  read: false,
+                },
+                ...prev.notifications,
+              ]
+            : prev.notifications,
+        auditLogs: [
+          makeAudit({
+            action: 'PUBLISH_ANNOUNCEMENT',
+            targetType: 'announcement',
+            targetId: item.id,
+            targetLabel: item.title,
+            oldValue: '—',
+            newValue: `${item.kind} (${item.targetUsernames === 'all' ? 'All users' : `${item.targetUsernames.length} selected`})`,
+            reason: item.message.slice(0, 80),
+          }),
+          ...prev.auditLogs,
+        ],
+      }));
+      showToast('Announcement sent!', 'success');
+    },
+    [activeAdmin.email, makeAudit, showToast]
+  );
+
+  const adminToggleAnnouncement = useCallback((id: string) => {
+    setState((prev) => ({
+      ...prev,
+      announcements: prev.announcements.map((a) =>
+        a.id === id ? { ...a, active: !a.active } : a
+      ),
+    }));
+  }, []);
+
+  const adminDeleteAnnouncement = useCallback(
+    (id: string) => {
+      setState((prev) => ({
+        ...prev,
+        announcements: prev.announcements.filter((a) => a.id !== id),
+      }));
+      showToast('Announcement deleted.', 'info');
+    },
+    [showToast]
+  );
+
+  const adminReplyTicket = useCallback(
+    (ticketId: string, text: string, status?: TicketStatus) => {
+      const clean = text.trim();
+      if (!clean) return;
+      const nowStr = formatNowTimestamp();
+      setState((prev) => ({
+        ...prev,
+        supportTickets: prev.supportTickets.map((t) =>
+          t.id === ticketId
+            ? {
+                ...t,
+                status: status ?? (t.status === 'Open' ? 'In Progress' : t.status),
+                updatedAt: nowStr,
+                messages: [
+                  ...t.messages,
+                  {
+                    id: `msg-${Date.now()}`,
+                    senderRole: 'admin',
+                    senderName: activeAdmin.name,
+                    text: clean,
+                    timestamp: nowStr,
+                  },
+                ],
+              }
+            : t
+        ),
+        auditLogs: [
+          makeAudit({
+            action: 'REPLY_TICKET',
+            targetType: 'ticket',
+            targetId: ticketId,
+            targetLabel: ticketId,
+            oldValue: '—',
+            newValue: status ?? 'Replied',
+            reason: clean.slice(0, 80),
+          }),
+          ...prev.auditLogs,
+        ],
+      }));
+      showToast('Reply sent to user ticket!', 'success');
+    },
+    [activeAdmin.name, makeAudit, showToast]
+  );
+
+  const adminUpdateTicketStatus = useCallback(
+    (ticketId: string, status: TicketStatus) => {
+      setState((prev) => ({
+        ...prev,
+        supportTickets: prev.supportTickets.map((t) =>
+          t.id === ticketId ? { ...t, status, updatedAt: formatNowTimestamp() } : t
+        ),
+      }));
+      showToast(`Ticket marked ${status}.`, 'info');
+    },
+    [showToast]
+  );
+
+  const markAllAdminAlertsRead = useCallback(() => {
+    setState((prev) => ({
+      ...prev,
+      adminLiveAlerts: (prev.adminLiveAlerts ?? []).map((a) => ({ ...a, read: true })),
+    }));
+  }, []);
+
+  const markAdminAlertRead = useCallback((id: string) => {
+    setState((prev) => ({
+      ...prev,
+      adminLiveAlerts: (prev.adminLiveAlerts ?? []).map((a) =>
+        a.id === id ? { ...a, read: true } : a
+      ),
+    }));
+  }, []);
+
+  const submitSupportTicket = useCallback(
+    (input: { subject: string; category: SupportTicket['category']; message: string }) => {
+      const now = Date.now();
+      const nowStr = formatNowTimestamp();
+      const ticket: SupportTicket = {
+        id: `tkt-${String(now).slice(-4)}`,
+        username: state.profile.username,
+        subject: input.subject.trim() || 'Support Request',
+        category: input.category,
+        status: 'Open',
+        createdAt: nowStr,
+        updatedAt: nowStr,
+        messages: [
+          {
+            id: `msg-${now}`,
+            senderRole: 'user',
+            senderName: state.profile.displayName,
+            text: input.message.trim(),
+            timestamp: nowStr,
+          },
+        ],
+      };
+      const tktAlert: AdminLiveAlert = {
+        id: `alert-tkt-${now}`,
+        kind: 'new_ticket',
+        title: input.category === 'ban_appeal' ? 'New Ban Appeal Ticket' : 'New Support Ticket',
+        detail: `${state.profile.displayName} (@${state.profile.username}) · ${ticket.subject}`,
+        username: state.profile.username,
+        targetPage: 'tickets',
+        read: false,
+        timestamp: nowStr,
+      };
+      setState((prev) => ({
+        ...prev,
+        supportTickets: [ticket, ...prev.supportTickets],
+        adminLiveAlerts: [tktAlert, ...(prev.adminLiveAlerts ?? [])].slice(0, 50),
+      }));
+      showToast('Your ticket has been submitted to EggBazaar Support!', 'success');
+    },
+    [showToast, state.profile.displayName, state.profile.username]
+  );
+
+  const adminSetMaintenance = useCallback(
+    (input: { enabled: boolean; message: string; endTime: string }) => {
+      const nowStr = formatNowTimestamp();
+      setState((prev) => ({
+        ...prev,
+        adminSettings: {
+          ...prev.adminSettings,
+          maintenancePreview: input.enabled,
+          maintenance: {
+            enabled: input.enabled,
+            message: input.message.trim() || 'EggBazaar is under maintenance. Back soon!',
+            endTime: input.endTime,
+            updatedBy: activeAdmin.email,
+            updatedAt: nowStr,
+          },
+        },
+        auditLogs: [
+          makeAudit({
+            action: input.enabled ? 'ENABLE_MAINTENANCE' : 'DISABLE_MAINTENANCE',
+            targetType: 'maintenance',
+            targetId: 'global',
+            targetLabel: 'Platform Maintenance Mode',
+            oldValue: prev.adminSettings.maintenance?.enabled ? 'ON' : 'OFF',
+            newValue: input.enabled ? 'ON' : 'OFF',
+            reason: input.message.trim() || 'Scheduled maintenance toggle',
+          }),
+          ...prev.auditLogs,
+        ],
+      }));
+      showToast(
+        input.enabled ? 'Maintenance Mode enabled for all users.' : 'Maintenance Mode turned OFF.',
+        input.enabled ? 'error' : 'success'
+      );
+    },
+    [activeAdmin.email, makeAudit, showToast]
+  );
+
+  const adminAddOrUpdateAccount = useCallback(
+    (account: AdminAccount) => {
+      setState((prev) => {
+        const exists = prev.adminAccounts.some((a) => a.id === account.id);
+        return {
+          ...prev,
+          adminAccounts: exists
+            ? prev.adminAccounts.map((a) => (a.id === account.id ? account : a))
+            : [...prev.adminAccounts, account],
+          auditLogs: [
+            makeAudit({
+              action: exists ? 'UPDATE_ADMIN_ROLE' : 'ADD_ADMIN_ACCOUNT',
+              targetType: 'admin_account',
+              targetId: account.id,
+              targetLabel: account.email,
+              oldValue: exists ? 'Previous role' : '—',
+              newValue: `${account.role} (2FA: ${account.twoFactorEnabled ? 'ON' : 'OFF'})`,
+              reason: 'Updated admin RBAC access',
+            }),
+            ...prev.auditLogs,
+          ],
+        };
+      });
+      showToast(`Admin account ${account.email} saved.`, 'success');
+    },
+    [makeAudit, showToast]
+  );
+
+  const adminToggleAccountActive = useCallback(
+    (id: string) => {
+      setState((prev) => ({
+        ...prev,
+        adminAccounts: prev.adminAccounts.map((a) =>
+          a.id === id ? { ...a, active: !a.active } : a
+        ),
+      }));
+      showToast('Admin account status updated.', 'info');
+    },
+    [showToast]
+  );
+
+  const metrics = useMemo(() => {
+    const activePlans = state.plans.filter((p) => p.status === 'Active');
+    const totalActiveHens = activePlans.reduce((sum, p) => sum + p.quantity, 0);
+    const farmiHensCount = activePlans
+      .filter((p) => (p.breed ?? 'farmi') === 'farmi')
+      .reduce((sum, p) => sum + p.quantity, 0);
+    const desiHensCount = activePlans
+      .filter((p) => p.breed === 'desi')
+      .reduce((sum, p) => sum + p.quantity, 0);
+    const farmiDailyEggs = activePlans
+      .filter((p) => (p.breed ?? 'farmi') === 'farmi')
+      .reduce((sum, p) => sum + p.quantity * p.dailyEggRate, 0);
+    const desiDailyEggs = activePlans
+      .filter((p) => p.breed === 'desi')
+      .reduce((sum, p) => sum + p.quantity * p.dailyEggRate, 0);
+    const farmiDailyEggValue = farmiDailyEggs * state.eggRate;
+    const desiDailyEggValue = desiDailyEggs * state.desiEggRate;
+    const dailyEggValueTotal = farmiDailyEggValue + desiDailyEggValue;
+    const dailyEggsTotal = farmiDailyEggs + desiDailyEggs;
+    const totalEggsBalance = state.plans.reduce((sum, p) => sum + p.availableToSell, 0);
+    const farmiEggsBalance = state.plans
+      .filter((p) => (p.breed ?? 'farmi') === 'farmi')
+      .reduce((sum, p) => sum + p.availableToSell, 0);
+    const desiEggsBalance = state.plans
+      .filter((p) => p.breed === 'desi')
+      .reduce((sum, p) => sum + p.availableToSell, 0);
+    const totalEggsCollected = state.plans.reduce((sum, p) => sum + p.collectedEggs, 0);
+    const totalHenInvestment = state.plans.reduce((sum, p) => sum + p.quantity * p.unitPrice, 0);
+    const totalProfitEggs = totalEggsCollected + state.referrals.referralRewardsEggs;
+    const totalApprovedDeposits = state.depositRequests
+      .filter((d) => d.status === 'Approved')
+      .reduce((sum, d) => sum + d.amount, 0);
+    const pendingDepositAmount = state.depositRequests
+      .filter((d) => d.status === 'Pending')
+      .reduce((sum, d) => sum + d.amount, 0);
+    const hasApprovedDeposit = totalApprovedDeposits > 0;
+    const unreadCount = state.notifications.filter((n) => !n.read).length;
+    const unreadAdminAlerts = (state.adminLiveAlerts ?? []).filter((a) => !a.read).length;
+    const coopCyclePercent =
+      sessionUsername && totalActiveHens > 0
+        ? Math.min(
+            99,
+            Math.max(1, Math.round(((86400 - state.coopSecondsRemaining) / 86400) * 100))
+          )
+        : 0;
+
+    return {
+      totalActiveHens,
+      farmiHensCount,
+      desiHensCount,
+      farmiDailyEggs,
+      desiDailyEggs,
+      farmiDailyEggValue,
+      desiDailyEggValue,
+      dailyEggValueTotal,
+      dailyEggsTotal,
+      totalEggsBalance,
+      farmiEggsBalance,
+      desiEggsBalance,
+      totalEggsCollected,
+      totalHenInvestment,
+      totalProfitEggs,
+      totalApprovedDeposits,
+      pendingDepositAmount,
+      hasApprovedDeposit,
+      unreadCount,
+      unreadAdminAlerts,
+      coopCyclePercent,
+    };
+  }, [state, sessionUsername]);
+
+  const isAdmin = useMemo(() => {
+    if (!sessionUsername) return false;
+    const activeAccount = accounts.find(
+      (a) => a.username.toLowerCase() === sessionUsername.toLowerCase()
+    );
+    const activeEmail = (activeAccount?.email ?? state.profile.email ?? '').trim().toLowerCase();
+    if (!activeEmail) return false;
+    return state.adminAccounts.some(
+      (adm) => adm.active && adm.email.trim().toLowerCase() === activeEmail
+    );
+  }, [accounts, sessionUsername, state.adminAccounts, state.profile.email]);
+
+  const value = useMemo<FarmContextValue>(
+    () => ({
+      state,
+      authStage,
+      hasCompletedOnboarding,
+      isAuthenticated: Boolean(sessionUsername),
+      isAdmin,
+      adminRedirectPending,
+      clearAdminRedirect,
+      authPrompt,
+      openAuthPrompt,
+      closeAuthPrompt,
+      setAuthStage,
+      finishSplash,
+      completeOnboarding,
+      replayIntro,
+      login,
+      signUp,
+      isUsernameTaken,
+      logout,
+      ...metrics,
+      toast,
+      showToast,
+      dismissToast,
+      buyHens,
+      buyBothHens,
+      sellEggs,
+      addPayoutAccount,
+      deletePayoutAccount,
+      submitDepositRequest,
+      approveDepositRequest,
+      rejectDepositRequest,
+      submitWithdrawalRequest,
+      approveWithdrawalRequest,
+      rejectWithdrawalRequest,
+      collectPendingEggs,
+      claimReferralRewards,
+      requestWithdrawal,
+      topUpWallet,
+      markAllNotificationsRead,
+      markNotificationRead,
+      markAllAdminAlertsRead,
+      markAdminAlertRead,
+      updateProfile,
+      changePassword,
+      updatePreferences,
+      updateMarketPricing,
+      updateDepositAccount,
+      addDepositAccount,
+      deleteDepositAccount,
+      updateAdminSettings,
+      adminAdjustUserWallet,
+      adminGiftEggs,
+      adminToggleUserStatus,
+      adminApproveDeposit,
+      adminRejectDeposit,
+      adminApproveWithdrawal,
+      adminRejectWithdrawal,
+      activeAdmin,
+      setActiveAdminId,
+      viewAsUser,
+      setViewAsUser,
+      logAdminAction,
+      adminBanUser,
+      adminUnbanUser,
+      adminUpdateUserNote,
+      adminSendPersonalNotification,
+      adminSendPasswordReset,
+      adminApproveDepositWithAudit,
+      adminRejectDepositWithReason,
+      adminApproveWithdrawalWithRef,
+      adminRejectWithdrawalWithReason,
+      adminSaveHenCatalogItem,
+      adminToggleHenCatalogItem,
+      adminSaveReferralLevels,
+      adminCreateAnnouncement,
+      adminToggleAnnouncement,
+      adminDeleteAnnouncement,
+      adminReplyTicket,
+      adminUpdateTicketStatus,
+      submitSupportTicket,
+      adminSetMaintenance,
+      adminAddOrUpdateAccount,
+      adminToggleAccountActive,
+    }),
+    [
+      state,
+      authStage,
+      hasCompletedOnboarding,
+      sessionUsername,
+      isAdmin,
+      adminRedirectPending,
+      clearAdminRedirect,
+      authPrompt,
+      openAuthPrompt,
+      closeAuthPrompt,
+      finishSplash,
+      completeOnboarding,
+      replayIntro,
+      login,
+      signUp,
+      isUsernameTaken,
+      logout,
+      metrics,
+      toast,
+      showToast,
+      dismissToast,
+      buyHens,
+      buyBothHens,
+      sellEggs,
+      addPayoutAccount,
+      deletePayoutAccount,
+      submitDepositRequest,
+      approveDepositRequest,
+      rejectDepositRequest,
+      submitWithdrawalRequest,
+      approveWithdrawalRequest,
+      rejectWithdrawalRequest,
+      collectPendingEggs,
+      claimReferralRewards,
+      requestWithdrawal,
+      topUpWallet,
+      markAllNotificationsRead,
+      markNotificationRead,
+      markAllAdminAlertsRead,
+      markAdminAlertRead,
+      updateProfile,
+      changePassword,
+      updatePreferences,
+      updateMarketPricing,
+      updateDepositAccount,
+      addDepositAccount,
+      deleteDepositAccount,
+      updateAdminSettings,
+      adminAdjustUserWallet,
+      adminGiftEggs,
+      adminToggleUserStatus,
+      adminApproveDeposit,
+      adminRejectDeposit,
+      adminApproveWithdrawal,
+      adminRejectWithdrawal,
+      activeAdmin,
+      viewAsUser,
+      logAdminAction,
+      adminBanUser,
+      adminUnbanUser,
+      adminUpdateUserNote,
+      adminSendPersonalNotification,
+      adminSendPasswordReset,
+      adminApproveDepositWithAudit,
+      adminRejectDepositWithReason,
+      adminApproveWithdrawalWithRef,
+      adminRejectWithdrawalWithReason,
+      adminSaveHenCatalogItem,
+      adminToggleHenCatalogItem,
+      adminSaveReferralLevels,
+      adminCreateAnnouncement,
+      adminToggleAnnouncement,
+      adminDeleteAnnouncement,
+      adminReplyTicket,
+      adminUpdateTicketStatus,
+      submitSupportTicket,
+      adminSetMaintenance,
+      adminAddOrUpdateAccount,
+      adminToggleAccountActive,
+    ]
+  );
+
+  return <FarmContext.Provider value={value}>{children}</FarmContext.Provider>;
+}
+
+export function useFarm() {
+  const ctx = useContext(FarmContext);
+  if (!ctx) throw new Error('useFarm must be used inside FarmProvider');
+  return ctx;
+}

@@ -1,0 +1,6 @@
+{
+  "name": "PinkCoop",
+  "description": "Manage your PinkCoop virtual hen farm, track daily egg production, buy FARMI HEN plans, sell eggs in the market, and earn team referral rewards.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

@@ -1,0 +1,287 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+@theme {
+  --color-primary: #c21869;
+  --color-on-primary: #ffffff;
+  --color-primary-container: #fc4c95;
+  --color-on-primary-container: #3e001d;
+  --color-secondary: #a8f000;
+  --color-on-secondary: #131f00;
+  --color-secondary-container: #d5ff8e;
+  --color-on-secondary-container: #233600;
+  --color-surface: #ffe0f0;
+  --color-on-surface: #790033;
+  --color-on-surface-variant: #650032;
+  --color-surface-container-lowest: #ffffff;
+  --color-surface-container-low: #fff0f7;
+  --color-surface-container: #ffecef;
+  --color-surface-container-high: #ffd9e2;
+  --color-outline: #ffb1c7;
+  --color-outline-variant: #ffd9e2;
+  --color-error: #ba1a1a;
+  --color-on-error: #ffffff;
+
+  --font-display: "Fredoka", ui-sans-serif, system-ui, sans-serif;
+  --font-headline: "Fredoka", ui-sans-serif, system-ui, sans-serif;
+  --font-title: "Fredoka", ui-sans-serif, system-ui, sans-serif;
+  --font-body: "Nunito", ui-sans-serif, system-ui, sans-serif;
+  --font-label: "Nunito", ui-sans-serif, system-ui, sans-serif;
+  --font-brand: "Plus Jakarta Sans", ui-sans-serif, system-ui, sans-serif;
+  --font-mono: "Space Mono", ui-monospace, SFMono-Regular, monospace;
+
+  --radius-sm: 10px;
+  --radius-DEFAULT: 16px;
+  --radius-md: 20px;
+  --radius-lg: 24px;
+  --radius-xl: 28px;
+}
+
+@layer base {
+  html,
+  body {
+    background-color: #ffe0f0;
+    color: #790033;
+    font-family: var(--font-body);
+    overflow-x: hidden;
+  }
+
+  button,
+  a {
+    -webkit-tap-highlight-color: transparent;
+  }
+
+  /* Custom subtle scrollbar */
+  ::-webkit-scrollbar {
+    width: 8px;
+    height: 8px;
+  }
+  ::-webkit-scrollbar-track {
+    background: #fff0f7;
+  }
+  ::-webkit-scrollbar-thumb {
+    background: #ffb1c7;
+    border-radius: 9999px;
+  }
+  ::-webkit-scrollbar-thumb:hover {
+    background: #fc4c95;
+  }
+}
+
+/* Signature PinkCoop glossy surface helpers matching the Stitch designs */
+.pinkcoop-shell-bg {
+  background-color: #ffe0f0;
+  background-image:
+    radial-gradient(circle at 12% 8%, rgba(255, 255, 255, 0.72) 0%, transparent 38%),
+    radial-gradient(circle at 88% 18%, rgba(255, 177, 199, 0.45) 0%, transparent 40%),
+    radial-gradient(circle at 50% 96%, rgba(213, 255, 142, 0.25) 0%, transparent 42%);
+}
+
+.pinkcoop-card {
+  background: linear-gradient(180deg, #ffffff 0%, #fff0f7 56%, #ffd9e2 100%);
+  border: 4px solid #ffffff;
+  box-shadow:
+    0 0 0 1px #ffb1c7,
+    0 12px 26px -10px rgba(121, 0, 51, 0.22),
+    0 4px 10px -4px rgba(194, 24, 105, 0.12);
+}
+
+.pinkcoop-card-soft {
+  background: linear-gradient(180deg, #ffffff 0%, #fff0f7 100%);
+  border: 3px solid #ffffff;
+  box-shadow:
+    0 0 0 1px #ffb1c7,
+    0 8px 18px -8px rgba(121, 0, 51, 0.18);
+}
+
+.pinkcoop-btn-lime {
+  background: linear-gradient(180deg, #beff2e 0%, #a8f000 72%, #8ed400 100%);
+  color: #131f00;
+  border: 2px solid #ffffff;
+  box-shadow:
+    0 0 0 1px #7ab800,
+    0 8px 16px -6px rgba(35, 54, 0, 0.35),
+    inset 0 2px 0 rgba(255, 255, 255, 0.6);
+}
+
+.pinkcoop-btn-lime:hover {
+  filter: brightness(1.03);
+}
+
+.pinkcoop-btn-lime:active {
+  transform: translateY(1px);
+}
+
+.pinkcoop-btn-berry {
+  background: linear-gradient(180deg, #e0207b 0%, #c21869 52%, #790033 100%);
+  color: #ffffff;
+  border: 2px solid #ffffff;
+  box-shadow:
+    0 0 0 1px #790033,
+    0 8px 16px -6px rgba(121, 0, 51, 0.42),
+    inset 0 2px 0 rgba(255, 255, 255, 0.3);
+}
+
+.pinkcoop-btn-berry:hover {
+  filter: brightness(1.04);
+}
+
+.pinkcoop-btn-berry:active {
+  transform: translateY(1px);
+}
+
+.pinkcoop-icon-ring {
+  border: 2px solid #ffffff;
+  box-shadow:
+    0 0 0 1px #ffb1c7,
+    0 4px 8px -3px rgba(121, 0, 51, 0.18);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}
+
+@keyframes pinkcoop-toast-in {
+  from {
+    opacity: 0;
+    transform: translate(-50%, 16px) scale(0.96);
+  }
+  to {
+    opacity: 1;
+    transform: translate(-50%, 0) scale(1);
+  }
+}
+
+.animate-toast-in {
+  animation: pinkcoop-toast-in 200ms cubic-bezier(0.2, 0, 0, 1) forwards;
+}
+
+@keyframes pinkcoop-fade-up {
+  from {
+    opacity: 0;
+    transform: translateY(8px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.animate-fade-up {
+  animation: pinkcoop-fade-up 220ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+@keyframes pinkcoop-drawer-in {
+  from {
+    transform: translateX(-100%);
+  }
+  to {
+    transform: translateX(0);
+  }
+}
+
+.animate-drawer-in {
+  animation: pinkcoop-drawer-in 220ms cubic-bezier(0.2, 0, 0, 1) forwards;
+}
+
+@keyframes pinkcoop-float-slow {
+  0%,
+  100% {
+    transform: translateY(0px) rotate(-3deg);
+  }
+  50% {
+    transform: translateY(-10px) rotate(3deg);
+  }
+}
+
+.animate-float-slow {
+  animation: pinkcoop-float-slow 3.8s ease-in-out infinite;
+}
+
+@keyframes pinkcoop-float-delayed {
+  0%,
+  100% {
+    transform: translateY(0px) rotate(4deg);
+  }
+  50% {
+    transform: translateY(-12px) rotate(-3deg);
+  }
+}
+
+.animate-float-delayed {
+  animation: pinkcoop-float-delayed 4.2s ease-in-out 0.6s infinite;
+}
+
+@keyframes pinkcoop-shimmer {
+  0% {
+    background-position: -200% 0;
+  }
+  100% {
+    background-position: 200% 0;
+  }
+}
+
+.animate-shimmer-bar {
+  background-image: linear-gradient(
+    90deg,
+    #8ed400 0%,
+    #a8f000 30%,
+    #e9ffaa 50%,
+    #a8f000 70%,
+    #8ed400 100%
+  );
+  background-size: 220% 100%;
+  animation: pinkcoop-shimmer 1.8s linear infinite;
+}
+
+@keyframes pinkcoop-pulse-halo {
+  0%,
+  100% {
+    transform: scale(1);
+    opacity: 0.55;
+  }
+  50% {
+    transform: scale(1.1);
+    opacity: 0.85;
+  }
+}
+
+.animate-pulse-halo {
+  animation: pinkcoop-pulse-halo 2.8s ease-in-out infinite;
+}
+
+@keyframes pinkcoop-modal-pop {
+  from {
+    opacity: 0;
+    transform: translateY(14px) scale(0.94);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+.animate-modal-pop {
+  animation: pinkcoop-modal-pop 240ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+@keyframes pinkcoop-backdrop-in {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+.animate-backdrop-in {
+  animation: pinkcoop-backdrop-in 180ms ease-out forwards;
+}
+

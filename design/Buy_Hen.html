@@ -1,0 +1,325 @@
+<!DOCTYPE html><html lang="en"><head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>PinkCoop — Buy Hen</title>
+  <script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
+  <script id="tailwind-config" data-stitch-original-src="6228039064737177===../../tailwind.config.js">/** @type {import('tailwindcss').Config} */
+globalThis.tailwind = globalThis.tailwind || {};
+globalThis.tailwind.config = {
+  darkMode: 'class',
+  theme: {
+    extend: {
+      colors: {
+        'primary': '#C21869',
+        'on-primary': '#FFFFFF',
+        'primary-container': '#FC4C95',
+        'on-primary-container': '#3E001D',
+        'secondary': '#A8F000',
+        'on-secondary': '#131F00',
+        'secondary-container': '#D5FF8E',
+        'on-secondary-container': '#233600',
+        'surface': '#FFE0F0',
+        'on-surface': '#790033',
+        'on-surface-variant': '#650032',
+        'surface-container-lowest': '#FFFFFF',
+        'surface-container-low': '#FFF0F7',
+        'surface-container': '#FFECEF',
+        'surface-container-high': '#FFD9E2',
+        'outline': '#FFB1C7',
+        'outline-variant': '#FFD9E2',
+        'error': '#BA1A1A',
+        'on-error': '#FFFFFF',
+      },
+      borderRadius: {
+        'sm': '10px',
+        'DEFAULT': '16px',
+        'md': '20px',
+        'lg': '24px',
+        'xl': '28px',
+        'full': '9999px',
+      },
+      spacing: {
+        'gutter-xs': '4px',
+        'gutter-sm': '8px',
+        'gutter-md': '12px',
+        'gutter-lg': '16px',
+        'gutter-xl': '24px',
+        'section': '20px',
+        'page-margin': '16px',
+      },
+      fontFamily: {
+        'display': ['"Fredoka"', 'sans-serif'],
+        'headline': ['"Fredoka"', 'sans-serif'],
+        'title': ['"Fredoka"', 'sans-serif'],
+        'body': ['"Nunito"', 'sans-serif'],
+        'label': ['"Nunito"', 'sans-serif'],
+        'mono': ['"Space Mono"', 'monospace'],
+      },
+      fontSize: {
+        'display-lg': ['36px', { lineHeight: '42px', letterSpacing: '-0.25px', fontWeight: '700' }],
+        'display-lg-mobile': ['30px', { lineHeight: '36px', letterSpacing: '-0.25px', fontWeight: '700' }],
+        'headline-lg': ['28px', { lineHeight: '34px', letterSpacing: '0px', fontWeight: '700' }],
+        'headline-md': ['22px', { lineHeight: '28px', letterSpacing: '0px', fontWeight: '700' }],
+        'title-lg': ['18px', { lineHeight: '24px', letterSpacing: '0px', fontWeight: '600' }],
+        'title-md': ['15px', { lineHeight: '20px', letterSpacing: '0px', fontWeight: '600' }],
+        'body-md': ['14px', { lineHeight: '20px', letterSpacing: '0px', fontWeight: '600' }],
+        'label-lg': ['13px', { lineHeight: '18px', letterSpacing: '0.2px', fontWeight: '700' }],
+        'label-sm': ['12px', { lineHeight: '14px', letterSpacing: '0.2px', fontWeight: '700' }],
+        'mono-md': ['13px', { lineHeight: '18px', letterSpacing: '0px', fontWeight: '700' }],
+      },
+      transitionDuration: {
+        'state-change': '120ms',
+        'surface-enter': '240ms',
+        'surface-exit': '160ms',
+      },
+      transitionDelay: {
+        'state-change': '0ms',
+        'surface-enter': '0ms',
+        'surface-exit': '0ms',
+      },
+      transitionTimingFunction: {
+        'state-change': 'ease-out',
+        'surface-enter': 'cubic-bezier(0.2, 0, 0, 1)',
+        'surface-exit': 'cubic-bezier(0.3, 0, 1, 1)',
+      },
+    },
+  },
+};
+if (typeof module !== 'undefined') module.exports = globalThis.tailwind.config;
+</script>
+  <link href="https://fonts.googleapis.com/css2?family=Fredoka:wght@500;600;700&amp;display=swap" rel="stylesheet">
+  <link href="https://fonts.googleapis.com/css2?family=Nunito:wght@600;700;800&amp;display=swap" rel="stylesheet">
+  <link href="https://fonts.googleapis.com/css2?family=Space+Mono:wght@700&amp;display=swap" rel="stylesheet">
+  <link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=block" rel="stylesheet">
+  <style>.material-symbols-outlined, .material-symbols-rounded, .material-symbols-sharp, .material-icons { display: inline-block; width: 1em; height: 1em; line-height: 1 !important; box-sizing: content-box; overflow: hidden; white-space: nowrap; direction: ltr; vertical-align: middle; } [hidden] { display: none !important; }</style>
+</head>
+<body class="bg-surface text-on-surface font-body antialiased">
+
+  <div class="min-h-screen w-full max-w-md mx-auto relative flex flex-col bg-surface">
+
+    <!-- FIXED TOP HEADER -->
+    <header class="fixed top-0 left-1/2 -translate-x-1/2 w-full max-w-md z-40 px-page-margin pt-gutter-sm">
+      <div class="flex items-center justify-between px-gutter-md py-gutter-sm rounded-xl bg-gradient-to-b from-surface-container-lowest to-surface-container-low border-2 border-surface-container-lowest ring-1 ring-outline shadow-lg">
+        <!-- Left: Hamburger Menu Button -->
+        <!-- COMPONENT: button-icon -->
+        <button id="open-drawer-btn" data-component-id="button-icon" data-component-type="button" data-component-variant="icon" type="button" aria-label="Open My Account menu" class="inline-flex items-center justify-center w-11 h-11 rounded-md bg-surface-container-low text-primary border-2 border-surface-container-lowest ring-1 ring-outline shadow-sm hover:bg-surface-container-high active:translate-y-0.5 transition-transform duration-state-change ease-state-change focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary">
+          <span class="material-symbols-outlined" aria-hidden="true">menu</span>
+        </button>
+
+        <!-- Center: 3D Chicken Logo + Vertical Pink Separator + App Name -->
+        <div class="flex items-center gap-gutter-sm">
+          <img src="https://lh3.googleusercontent.com/aida/ALJJyrBNpdIIR92rtlitfj-6Ss_N2DiTY4Yz5467jdQXiLZ9W-9tcaN16xd94bGz2H3DvbzCgAFyZB_29leDMWSILDqz94TPMnSbqSz8O7kBrHvL3NQL7ZdnvvR4ZcwqsiTq-VGfJPz0iku7vdMnPTzpzCVjpREUchYhB1bTtUwoUPA3M3hMMsXTp1jHdyYAoPHV0l8Pl0ra58X_AmUBd_0VOdd8TaQ8rXd_tBholG8if0AVmCNJG6aWEA" alt="PinkCoop 3D Chicken and Eggs Logo" class="w-9 h-9 rounded-full object-cover border-2 border-surface-container-lowest shadow-sm" data-stitch-original-src="7cdccc368b9c8dfb===../../images/logo_hen_eggs.jpg">
+          <span class="w-0.5 h-6 bg-outline rounded-full" aria-hidden="true"></span>
+          <span data-design-text-token="headline-md" class="font-headline text-headline-md text-on-surface tracking-tight">PinkCoop</span>
+        </div>
+
+        <!-- Right: Notification Button with 3D Pink Bell -->
+        <button id="notif-btn" type="button" aria-label="Notifications (3 unread)" class="relative inline-flex items-center justify-center w-11 h-11 rounded-md bg-surface-container-low border-2 border-surface-container-lowest ring-1 ring-outline shadow-sm hover:bg-surface-container-high active:translate-y-0.5 transition-transform duration-state-change ease-state-change focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary">
+          <img src="https://lh3.googleusercontent.com/aida/ALJJyrCjtOoo1HSnI894g2c7C84DNmAexuXRY4zfg4gz49qYwmqkEtmkQ0Hj0y1dcfohdZ9zdK13E6Rei9AnhKPylze2Kud4wm76ybcTBVIpRJ_kM3z7eW56ZPAfBCi93AD6053eZQ4ws6EmLbUhVecF1_vxkORAb9RqXZLdUp2akir0hqKoAP51VpKp5BWoRv07A9ZEJYECtuMkuQiFZXSprqiyVT2gWmdmu8RAt6cLvbTYK2Bg96Bg" alt aria-hidden="true" class="w-8 h-8 rounded-sm object-cover" data-stitch-original-src="ef34b01c1c662476===../../images/icon_3d_bell.jpg">
+          <!-- COMPONENT: badge-numeric -->
+          <span data-component-id="badge-numeric" data-component-type="badge" data-component-variant="numeric" aria-hidden="true" class="absolute -top-1 -right-1 inline-flex items-center justify-center min-w-[20px] h-5 px-gutter-xs rounded-full bg-primary text-on-primary border border-surface-container-lowest shadow-sm tabular-nums">
+            <span data-design-text-token="label-sm" class="font-label text-label-sm">3</span>
+          </span>
+        </button>
+      </div>
+    </header>
+
+    <!-- MAIN CONTENT: SELECT HENS -->
+    <main class="flex-1 px-page-margin pt-24 pb-28 flex flex-col gap-section">
+
+      <!-- Page Heading -->
+      <div class="flex items-center justify-between">
+        <h1 data-design-text-token="display-lg-mobile" class="font-display text-display-lg-mobile text-on-surface">Select Hens</h1>
+        <span data-design-text-token="label-sm" class="px-gutter-md py-gutter-xs rounded-full bg-surface-container-lowest text-primary border border-outline shadow-sm font-label text-label-sm">1 Plan Available</span>
+      </div>
+
+      <!-- Large Glossy Hen Plan Card -->
+      <!-- COMPONENT: card-action -->
+      <article data-component-id="card-action" data-component-type="card" data-component-variant="action" class="rounded-xl bg-gradient-to-b from-surface-container-lowest via-surface-container-low to-surface-container p-gutter-lg border-2 border-surface-container-lowest ring-1 ring-outline shadow-xl flex flex-col gap-gutter-lg">
+        <!-- Top Brand Pill + Large 3D White Hen Illustration -->
+        <div class="flex flex-col items-center text-center gap-gutter-sm">
+          <div class="inline-flex items-center gap-gutter-xs px-gutter-md py-gutter-xs rounded-full bg-surface-container-lowest border border-outline shadow-sm">
+            <img src="https://lh3.googleusercontent.com/aida/ALJJyrBNpdIIR92rtlitfj-6Ss_N2DiTY4Yz5467jdQXiLZ9W-9tcaN16xd94bGz2H3DvbzCgAFyZB_29leDMWSILDqz94TPMnSbqSz8O7kBrHvL3NQL7ZdnvvR4ZcwqsiTq-VGfJPz0iku7vdMnPTzpzCVjpREUchYhB1bTtUwoUPA3M3hMMsXTp1jHdyYAoPHV0l8Pl0ra58X_AmUBd_0VOdd8TaQ8rXd_tBholG8if0AVmCNJG6aWEA" alt aria-hidden="true" class="w-5 h-5 rounded-full object-cover" data-stitch-original-src="7cdccc368b9c8dfb===../../images/logo_hen_eggs.jpg">
+            <span data-design-text-token="label-sm" class="font-label text-label-sm text-primary">PinkCoop Certified</span>
+          </div>
+
+          <div class="w-40 h-40 rounded-xl bg-surface-container-lowest p-gutter-sm border-2 border-surface-container-lowest ring-1 ring-outline shadow-md flex items-center justify-center">
+            <img src="https://lh3.googleusercontent.com/aida/ALJJyrBwAPT4ypC9HoDTm3Z057jQhP6qIwReKlRo4uWr9ZXJk_YbSUDocOBpH0-0zyCuz0i46lY1BPj1ClOzPfInI5yH2mWuRH_2tAs7W6fTYQJnW9MrCYXHW9gQ0E70LTQW7Lz20hZH8N7qNkTiK1N7wmzRLsBz6yKYpApDeXVwTV9-mZzh-jqS7SLopLD_bEUiyJAEqbvWfNid72jbk4Lfye_tX9Rai2TCsvjk3Dolpv0IRTTsp70" alt="3D White Farmi Hen with red comb" class="w-full h-full rounded-lg object-cover" data-stitch-original-src="e308211505b366dd===../../images/icon_3d_hen.jpg">
+          </div>
+
+          <div class="flex flex-col gap-gutter-xs">
+            <h2 data-design-text-token="headline-lg" class="font-headline text-headline-lg text-on-surface tracking-wide">FARMI HEN</h2>
+            <p data-design-text-token="body-md" class="font-body text-body-md text-on-surface-variant">High-yield daily laying hen for your PinkCoop farm</p>
+          </div>
+        </div>
+
+        <!-- Compact Feature Cards Grid (2x2) with Small 3D Icons -->
+        <div class="grid grid-cols-2 gap-gutter-md">
+          <!-- Hen Price -->
+          <div class="rounded-lg bg-surface-container-lowest p-gutter-md border border-outline shadow-sm flex items-center gap-gutter-sm">
+            <img src="https://lh3.googleusercontent.com/aida/ALJJyrCA44rbTZs3s_QEz_dom3tlvpgOksMOCfnNnRLbHFjY8yZJ0gK3eEBol7L15UKZ6Oi_nHcNGqFvMdyE92nppYAtUYX7sNODxmelZPUdV1gOU2J6lL0JVN8B5i3vm-TAjFuiIR03J1-lyV3D0c7YTvp_ukNHSlAMrh5C1HP0rjzwHdsKnCmT6hyX7Ls1OXb5WRtQax_cnzP5RGq_3_wf_LuL_-DT9sbcM8kOkbEH6oY-p5OJOrEKe-zB-yLngA" alt aria-hidden="true" class="w-11 h-11 rounded-md object-cover border border-surface-container-lowest shadow-sm shrink-0" data-stitch-original-src="f400e4160621e12b===../../images/icon_3d_coins_eggs.jpg">
+            <div class="min-w-0 flex flex-col">
+              <span data-design-text-token="label-sm" class="font-label text-label-sm text-on-surface-variant">Hen Price</span>
+              <span data-design-text-token="title-md" class="font-title text-title-md text-primary tabular-nums">Rs. 450</span>
+            </div>
+          </div>
+
+          <!-- Daily Egg -->
+          <div class="rounded-lg bg-surface-container-lowest p-gutter-md border border-outline shadow-sm flex items-center gap-gutter-sm">
+            <img src="https://lh3.googleusercontent.com/aida/ALJJyrBz09M5kH8-0YynrdK3FojUC8JDpr1yJhrhHwROODPWVvg4TJpa2xn5p0Qq5H9pRKqZZ1SFjwRtBFtcjkdxMMz8p8q88pCLxkcbZqqhnYJ596L4Fm88I7j19KOEZFWOScVDHVmAidbVxCId1LNSCBvvURemEPVgnZYZTUv2oiLF1aJOBLW-WxrDUTjljxBY2p4SV8zTqUf3Vy_jDiEVv5HTbV9rBfRoZ8Y6jNbQTinzab17ST8cRsCNaiEn1g" alt aria-hidden="true" class="w-11 h-11 rounded-md object-cover border border-surface-container-lowest shadow-sm shrink-0" data-stitch-original-src="5ed971ea77c09740===../../images/icon_3d_egg_basket.jpg">
+            <div class="min-w-0 flex flex-col">
+              <span data-design-text-token="label-sm" class="font-label text-label-sm text-on-surface-variant">Daily Egg</span>
+              <span data-design-text-token="title-md" class="font-title text-title-md text-on-surface tabular-nums">1 Egg</span>
+            </div>
+          </div>
+
+          <!-- Referral Eggs -->
+          <div class="rounded-lg bg-surface-container-lowest p-gutter-md border border-outline shadow-sm flex items-center gap-gutter-sm">
+            <img src="https://lh3.googleusercontent.com/aida/ALJJyrAzp2Sp2l-2q1FUbiMoagoCnmrzXRIPFXvv9W7qrEK56or8a7g33dmreAYa8cnUiz1drO7IxKPSTx94vZNqIImKHgHlfozM8vKoDh8-KugIz4spzar6STh83vej4xpBxdk3HLxrQeL__GaXVX3Zg0xhsCMcUQSANelp3gexOEFTqB9aNkzoqxrTwNBy_bQCvzVEeFzKTYxhzyMFYDxW69ILnM5dQelfA86jcb_oBR4PdsGvmcm9VtTmb-4" alt aria-hidden="true" class="w-11 h-11 rounded-md object-cover border border-surface-container-lowest shadow-sm shrink-0" data-stitch-original-src="a4f2199f8abd0caa===../../images/icon_3d_gift_box.jpg">
+            <div class="min-w-0 flex flex-col">
+              <span data-design-text-token="label-sm" class="font-label text-label-sm text-on-surface-variant">Referral Eggs</span>
+              <span data-design-text-token="title-md" class="font-title text-title-md text-on-surface tabular-nums">2 Eggs</span>
+            </div>
+          </div>
+
+          <!-- Duration -->
+          <div class="rounded-lg bg-surface-container-lowest p-gutter-md border border-outline shadow-sm flex items-center gap-gutter-sm">
+            <img src="https://lh3.googleusercontent.com/aida/ALJJyrDI7Q83i_HZ1-X8iKPSPw7afvlPxBSEE1GDiWO2m1M0TvpSxkKNn6l2JgwqJk5z0Pz4zabJheijjUJSt-9uroF9tMuusZy7HDeoO2sS-qqZMn6FCRc-0fwBXwZuNlNqxMsuRZq5vm6weRfwCoKWN3xsq3i5psa1zKsbMtYvOqRJqz95bNg15Y4ilFa1atu_tRdNFmiorfYDrptC90uZcq20NnxP2JR22h8P4z_Mnaq33QTBiH_bCXeVYM9g" alt aria-hidden="true" class="w-11 h-11 rounded-md object-cover border border-surface-container-lowest shadow-sm shrink-0" data-stitch-original-src="43a24723c7820014===../../images/icon_3d_farm_house.jpg">
+            <div class="min-w-0 flex flex-col">
+              <span data-design-text-token="label-sm" class="font-label text-label-sm text-on-surface-variant">Duration</span>
+              <span data-design-text-token="title-md" class="font-title text-title-md text-on-surface tabular-nums">300 Days</span>
+            </div>
+          </div>
+        </div>
+
+        <!-- Large Green BUY HEN Button -->
+        <footer>
+          <!-- COMPONENT: button-primary -->
+          <button data-component-id="button-primary" data-component-type="button" data-component-variant="primary" type="button" class="w-full inline-flex items-center justify-center gap-gutter-sm px-gutter-xl py-gutter-md rounded-lg bg-secondary text-on-secondary border-2 border-surface-container-lowest shadow-lg hover:brightness-105 active:translate-y-0.5 transition-transform duration-state-change ease-state-change focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary">
+            <span data-design-text-token="title-lg" class="font-title text-title-lg">BUY HEN</span>
+          </button>
+        </footer>
+      </article>
+
+    </main>
+
+    <!-- FIXED BOTTOM NAVIGATION BAR (Exact 4 items) -->
+    <nav aria-label="Primary Navigation" class="fixed bottom-0 left-1/2 -translate-x-1/2 w-full max-w-md z-40 px-page-margin pb-gutter-sm">
+      <div class="grid grid-cols-4 items-center gap-gutter-xs px-gutter-sm py-gutter-sm rounded-xl bg-gradient-to-b from-surface-container-lowest to-surface-container-low border-2 border-surface-container-lowest ring-1 ring-outline shadow-xl">
+        <!-- 1. Home -->
+        <a href="../home-dashboard/HomeDashboard.html" class="flex flex-col items-center gap-gutter-xs py-gutter-xs">
+          <span class="w-11 h-11 rounded-full bg-surface border-2 border-surface-container-lowest shadow-sm flex items-center justify-center p-1">
+            <img src="https://lh3.googleusercontent.com/aida/ALJJyrAfcktoFePsNQ-naQQHxpDGABm0qDfmQVmWMDRkFsdC0d4UTrQFeeUUsYqBr60Y1yxzVglGQpG2WjadoFt3dj1CRW84uumssyky4FkdfiPhZ2MNY9Br0ycScXntmVCNrlxzfaXRQl2cAtU1OKhviJn8dUa5U_eJy9y8myhBDbD4p0s6qKxVrAqkTx2CGPhmiPiVADs4hB-JwCW8KM1ve8fgNLJhCoQIlWkQQe2Ie2Jrwhi9y8zD" alt aria-hidden="true" class="w-full h-full rounded-full object-cover" data-stitch-original-src="80415036774192df===../../images/icon_3d_home.jpg">
+          </span>
+          <span data-design-text-token="label-sm" class="font-label text-label-sm text-on-surface-variant">Home</span>
+        </a>
+
+        <!-- 2. Buy Hen (Selected -> Neon Green) -->
+        <a href="#buy-hen" aria-current="page" class="flex flex-col items-center gap-gutter-xs py-gutter-xs">
+          <span class="w-11 h-11 rounded-full bg-secondary border-2 border-surface-container-lowest shadow-md flex items-center justify-center p-1">
+            <img src="https://lh3.googleusercontent.com/aida/ALJJyrBwAPT4ypC9HoDTm3Z057jQhP6qIwReKlRo4uWr9ZXJk_YbSUDocOBpH0-0zyCuz0i46lY1BPj1ClOzPfInI5yH2mWuRH_2tAs7W6fTYQJnW9MrCYXHW9gQ0E70LTQW7Lz20hZH8N7qNkTiK1N7wmzRLsBz6yKYpApDeXVwTV9-mZzh-jqS7SLopLD_bEUiyJAEqbvWfNid72jbk4Lfye_tX9Rai2TCsvjk3Dolpv0IRTTsp70" alt aria-hidden="true" class="w-full h-full rounded-full object-cover" data-stitch-original-src="e308211505b366dd===../../images/icon_3d_hen.jpg">
+          </span>
+          <span data-design-text-token="label-sm" class="font-label text-label-sm text-on-surface">Buy Hen</span>
+        </a>
+
+        <!-- 3. My Farm -->
+        <a href="#my-farm" class="flex flex-col items-center gap-gutter-xs py-gutter-xs">
+          <span class="w-11 h-11 rounded-full bg-surface border-2 border-surface-container-lowest shadow-sm flex items-center justify-center p-1">
+            <img src="https://lh3.googleusercontent.com/aida/ALJJyrDI7Q83i_HZ1-X8iKPSPw7afvlPxBSEE1GDiWO2m1M0TvpSxkKNn6l2JgwqJk5z0Pz4zabJheijjUJSt-9uroF9tMuusZy7HDeoO2sS-qqZMn6FCRc-0fwBXwZuNlNqxMsuRZq5vm6weRfwCoKWN3xsq3i5psa1zKsbMtYvOqRJqz95bNg15Y4ilFa1atu_tRdNFmiorfYDrptC90uZcq20NnxP2JR22h8P4z_Mnaq33QTBiH_bCXeVYM9g" alt aria-hidden="true" class="w-full h-full rounded-full object-cover" data-stitch-original-src="43a24723c7820014===../../images/icon_3d_farm_house.jpg">
+          </span>
+          <span data-design-text-token="label-sm" class="font-label text-label-sm text-on-surface-variant">My Farm</span>
+        </a>
+
+        <!-- 4. Sell Eggs -->
+        <a href="#sell-eggs" class="flex flex-col items-center gap-gutter-xs py-gutter-xs">
+          <span class="w-11 h-11 rounded-full bg-surface border-2 border-surface-container-lowest shadow-sm flex items-center justify-center p-1">
+            <img src="https://lh3.googleusercontent.com/aida/ALJJyrCA44rbTZs3s_QEz_dom3tlvpgOksMOCfnNnRLbHFjY8yZJ0gK3eEBol7L15UKZ6Oi_nHcNGqFvMdyE92nppYAtUYX7sNODxmelZPUdV1gOU2J6lL0JVN8B5i3vm-TAjFuiIR03J1-lyV3D0c7YTvp_ukNHSlAMrh5C1HP0rjzwHdsKnCmT6hyX7Ls1OXb5WRtQax_cnzP5RGq_3_wf_LuL_-DT9sbcM8kOkbEH6oY-p5OJOrEKe-zB-yLngA" alt aria-hidden="true" class="w-full h-full rounded-full object-cover" data-stitch-original-src="f400e4160621e12b===../../images/icon_3d_coins_eggs.jpg">
+          </span>
+          <span data-design-text-token="label-sm" class="font-label text-label-sm text-on-surface-variant">Sell Eggs</span>
+        </a>
+      </div>
+    </nav>
+
+    <!-- SIDE MENU / MY ACCOUNT DRAWER -->
+    <!-- COMPONENT: drawer-left -->
+    <dialog id="account-drawer" data-component-id="drawer-left" data-component-type="drawer" data-component-variant="left" aria-labelledby="drawer-left-01-title" class="m-0 h-full max-h-none w-80 max-w-full bg-surface text-on-surface border-r-2 border-surface-container-lowest shadow-2xl p-gutter-lg backdrop:bg-on-primary-container/40">
+      <header class="flex items-center justify-between pb-gutter-md mb-gutter-md border-b border-outline">
+        <div class="flex items-center gap-gutter-sm">
+          <img src="https://lh3.googleusercontent.com/aida/ALJJyrBNpdIIR92rtlitfj-6Ss_N2DiTY4Yz5467jdQXiLZ9W-9tcaN16xd94bGz2H3DvbzCgAFyZB_29leDMWSILDqz94TPMnSbqSz8O7kBrHvL3NQL7ZdnvvR4ZcwqsiTq-VGfJPz0iku7vdMnPTzpzCVjpREUchYhB1bTtUwoUPA3M3hMMsXTp1jHdyYAoPHV0l8Pl0ra58X_AmUBd_0VOdd8TaQ8rXd_tBholG8if0AVmCNJG6aWEA" alt aria-hidden="true" class="w-9 h-9 rounded-full object-cover border-2 border-surface-container-lowest shadow-sm" data-stitch-original-src="7cdccc368b9c8dfb===../../images/logo_hen_eggs.jpg">
+          <h2 id="drawer-left-01-title" data-design-text-token="headline-md" class="font-headline text-headline-md text-on-surface">My Account</h2>
+        </div>
+        <button id="close-drawer-btn" type="button" aria-label="Close My Account menu" class="inline-flex items-center justify-center w-10 h-10 rounded-md bg-surface-container-low text-primary border-2 border-surface-container-lowest ring-1 ring-outline shadow-sm hover:bg-surface-container-high">
+          <span class="material-symbols-outlined" aria-hidden="true">close</span>
+        </button>
+      </header>
+
+      <nav aria-label="Account Menu" class="flex flex-col gap-gutter-sm">
+        <a href="../home-dashboard/HomeDashboard.html" class="flex items-center gap-gutter-md p-gutter-sm rounded-lg bg-surface-container-low text-on-surface border-2 border-surface-container-lowest ring-1 ring-outline shadow-sm hover:bg-surface-container-high">
+          <img src="https://lh3.googleusercontent.com/aida/ALJJyrAfcktoFePsNQ-naQQHxpDGABm0qDfmQVmWMDRkFsdC0d4UTrQFeeUUsYqBr60Y1yxzVglGQpG2WjadoFt3dj1CRW84uumssyky4FkdfiPhZ2MNY9Br0ycScXntmVCNrlxzfaXRQl2cAtU1OKhviJn8dUa5U_eJy9y8myhBDbD4p0s6qKxVrAqkTx2CGPhmiPiVADs4hB-JwCW8KM1ve8fgNLJhCoQIlWkQQe2Ie2Jrwhi9y8zD" alt aria-hidden="true" class="w-9 h-9 rounded-sm object-cover border border-surface-container-lowest" data-stitch-original-src="80415036774192df===../../images/icon_3d_home.jpg">
+          <span data-design-text-token="title-md" class="font-title text-title-md">Home</span>
+        </a>
+
+        <a href="#buy-hen" class="flex items-center gap-gutter-md p-gutter-sm rounded-lg bg-secondary text-on-secondary border-2 border-surface-container-lowest shadow-md">
+          <img src="https://lh3.googleusercontent.com/aida/ALJJyrBwAPT4ypC9HoDTm3Z057jQhP6qIwReKlRo4uWr9ZXJk_YbSUDocOBpH0-0zyCuz0i46lY1BPj1ClOzPfInI5yH2mWuRH_2tAs7W6fTYQJnW9MrCYXHW9gQ0E70LTQW7Lz20hZH8N7qNkTiK1N7wmzRLsBz6yKYpApDeXVwTV9-mZzh-jqS7SLopLD_bEUiyJAEqbvWfNid72jbk4Lfye_tX9Rai2TCsvjk3Dolpv0IRTTsp70" alt aria-hidden="true" class="w-9 h-9 rounded-sm object-cover border border-surface-container-lowest" data-stitch-original-src="e308211505b366dd===../../images/icon_3d_hen.jpg">
+          <span data-design-text-token="title-md" class="font-title text-title-md">Buy Hen</span>
+        </a>
+
+        <a href="#my-farm" class="flex items-center gap-gutter-md p-gutter-sm rounded-lg bg-surface-container-low text-on-surface border-2 border-surface-container-lowest ring-1 ring-outline shadow-sm hover:bg-surface-container-high">
+          <img src="https://lh3.googleusercontent.com/aida/ALJJyrDI7Q83i_HZ1-X8iKPSPw7afvlPxBSEE1GDiWO2m1M0TvpSxkKNn6l2JgwqJk5z0Pz4zabJheijjUJSt-9uroF9tMuusZy7HDeoO2sS-qqZMn6FCRc-0fwBXwZuNlNqxMsuRZq5vm6weRfwCoKWN3xsq3i5psa1zKsbMtYvOqRJqz95bNg15Y4ilFa1atu_tRdNFmiorfYDrptC90uZcq20NnxP2JR22h8P4z_Mnaq33QTBiH_bCXeVYM9g" alt aria-hidden="true" class="w-9 h-9 rounded-sm object-cover border border-surface-container-lowest" data-stitch-original-src="43a24723c7820014===../../images/icon_3d_farm_house.jpg">
+          <span data-design-text-token="title-md" class="font-title text-title-md">My Farm</span>
+        </a>
+
+        <a href="#sell-eggs" class="flex items-center gap-gutter-md p-gutter-sm rounded-lg bg-surface-container-low text-on-surface border-2 border-surface-container-lowest ring-1 ring-outline shadow-sm hover:bg-surface-container-high">
+          <img src="https://lh3.googleusercontent.com/aida/ALJJyrCA44rbTZs3s_QEz_dom3tlvpgOksMOCfnNnRLbHFjY8yZJ0gK3eEBol7L15UKZ6Oi_nHcNGqFvMdyE92nppYAtUYX7sNODxmelZPUdV1gOU2J6lL0JVN8B5i3vm-TAjFuiIR03J1-lyV3D0c7YTvp_ukNHSlAMrh5C1HP0rjzwHdsKnCmT6hyX7Ls1OXb5WRtQax_cnzP5RGq_3_wf_LuL_-DT9sbcM8kOkbEH6oY-p5OJOrEKe-zB-yLngA" alt aria-hidden="true" class="w-9 h-9 rounded-sm object-cover border border-surface-container-lowest" data-stitch-original-src="f400e4160621e12b===../../images/icon_3d_coins_eggs.jpg">
+          <span data-design-text-token="title-md" class="font-title text-title-md">Sell Eggs</span>
+        </a>
+
+        <a href="#transactions" class="flex items-center gap-gutter-md p-gutter-sm rounded-lg bg-surface-container-low text-on-surface border-2 border-surface-container-lowest ring-1 ring-outline shadow-sm hover:bg-surface-container-high">
+          <img src="https://lh3.googleusercontent.com/aida/ALJJyrBz09M5kH8-0YynrdK3FojUC8JDpr1yJhrhHwROODPWVvg4TJpa2xn5p0Qq5H9pRKqZZ1SFjwRtBFtcjkdxMMz8p8q88pCLxkcbZqqhnYJ596L4Fm88I7j19KOEZFWOScVDHVmAidbVxCId1LNSCBvvURemEPVgnZYZTUv2oiLF1aJOBLW-WxrDUTjljxBY2p4SV8zTqUf3Vy_jDiEVv5HTbV9rBfRoZ8Y6jNbQTinzab17ST8cRsCNaiEn1g" alt aria-hidden="true" class="w-9 h-9 rounded-sm object-cover border border-surface-container-lowest" data-stitch-original-src="5ed971ea77c09740===../../images/icon_3d_egg_basket.jpg">
+          <span data-design-text-token="title-md" class="font-title text-title-md">Transaction History</span>
+        </a>
+
+        <a href="#my-team" class="flex items-center gap-gutter-md p-gutter-sm rounded-lg bg-surface-container-low text-on-surface border-2 border-surface-container-lowest ring-1 ring-outline shadow-sm hover:bg-surface-container-high">
+          <img src="https://lh3.googleusercontent.com/aida/ALJJyrDAlK7sfyb_ZyM_j6JAc8bSwXd0aqIvELVCXgv8nL9L5YBxQColn0WvS6tic9x1bCoK0V50ZLwUEwsuke4YY03HOiOf-broDgm82kljAbzoba2fXMKaGH1Pe5wSdXBviSX3pjANTuGObS4E2XnWfeU-7wFS-p1_JTWeNwgSkeOPskwwHu4qaUEcu13tFut8q64kWe1Ex9aG1ci5AttzHL9IAdwLq_HoDbY5I-vrma0TSpPFfOwAfg" alt aria-hidden="true" class="w-9 h-9 rounded-sm object-cover border border-surface-container-lowest" data-stitch-original-src="e7ba91c44cbb5980===../../images/icon_3d_group.jpg">
+          <span data-design-text-token="title-md" class="font-title text-title-md">My Team</span>
+        </a>
+
+        <a href="#support" class="flex items-center gap-gutter-md p-gutter-sm rounded-lg bg-surface-container-low text-on-surface border-2 border-surface-container-lowest ring-1 ring-outline shadow-sm hover:bg-surface-container-high">
+          <img src="https://lh3.googleusercontent.com/aida/ALJJyrB7fEbObO_6VdRew6rmLFLCMLhsruVNq-kiC-BXE0jVITAI2L7dW3RhSk3gWbaUpfCyDQEsLaac6k5BmmT6aIwJdVTiALqrCXbEXsNeJqVwHsPWMYuNWRIVC3VnCl8wSboUdolWTxhwKAXAQf6jSC9dEpE_yd3Kj_TQK9xXkt4itscHTAG2tCxjmwJ_eUB6i-Otc0NHSHYXc4b22TQL5HdpoB2uQTuq37rymjG3rwVevXz7bymUVkfX3g" alt aria-hidden="true" class="w-9 h-9 rounded-sm object-cover border border-surface-container-lowest" data-stitch-original-src="b04c139d36c55e5b===../../images/icon_3d_support.jpg">
+          <span data-design-text-token="title-md" class="font-title text-title-md">Support</span>
+        </a>
+
+        <a href="#logout" class="flex items-center gap-gutter-md p-gutter-sm rounded-lg bg-surface-container-low text-primary border-2 border-surface-container-lowest ring-1 ring-outline shadow-sm hover:bg-surface-container-high">
+          <span class="w-9 h-9 rounded-sm bg-surface flex items-center justify-center border border-surface-container-lowest text-primary">
+            <span class="material-symbols-outlined" aria-hidden="true">logout</span>
+          </span>
+          <span data-design-text-token="title-md" class="font-title text-title-md">Log Out</span>
+        </a>
+      </nav>
+    </dialog>
+
+  </div>
+
+  <script>
+    (function () {
+      const drawer = document.getElementById('account-drawer');
+      const openBtn = document.getElementById('open-drawer-btn');
+      const closeBtn = document.getElementById('close-drawer-btn');
+
+      if (openBtn && drawer) {
+        openBtn.addEventListener('click', () => drawer.showModal());
+      }
+      if (closeBtn && drawer) {
+        closeBtn.addEventListener('click', () => drawer.close());
+      }
+      if (drawer) {
+        drawer.addEventListener('click', (e) => {
+          if (e.target === drawer) drawer.close();
+        });
+      }
+    })();
+  </script>
+
+
+
+</body></html>

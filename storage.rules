@@ -1,0 +1,59 @@
+rules_version = '2';
+
+service firebase.storage {
+  match /b/{bucket}/o {
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function role() {
+      return isSignedIn() ? request.auth.token.role : null;
+    }
+
+    function isAdmin() {
+      return role() == 'super_admin';
+    }
+
+    function isFinance() {
+      return role() == 'super_admin';
+    }
+
+    function isValidImage() {
+      return request.resource.contentType.matches('image/(png|jpeg|webp)')
+        && request.resource.size < 5 * 1024 * 1024;
+    }
+
+    // User deposit payment screenshots (owner upload, owner/admin read, no overwrite)
+    match /depositScreenshots/{uid}/{fileName} {
+      allow read: if (isSignedIn() && request.auth.uid == uid) || isAdmin();
+      allow create: if isSignedIn()
+        && request.auth.uid == uid
+        && isValidImage();
+      allow update, delete: if false;
+    }
+
+    // Payment method QR codes (Finance/Super Admin upload, public read)
+    match /paymentQrCodes/{fileName} {
+      allow read: if true;
+      allow write: if isFinance() && isValidImage();
+    }
+
+    // Hen plan catalog images (Finance/Super Admin upload, public read)
+    match /catalogImages/{fileName} {
+      allow read: if true;
+      allow write: if isFinance() && isValidImage();
+    }
+
+    // App branding / logo (Super Admin only)
+    match /branding/{fileName} {
+      allow read: if true;
+      allow write: if role() == 'super_admin' && isValidImage();
+    }
+
+    // Deny everything else
+    match /{allPaths=**} {
+      allow read, write: if false;
+    }
+  }
+}

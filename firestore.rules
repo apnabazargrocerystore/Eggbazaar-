@@ -1,0 +1,208 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // -------------------------------------------------------------------------
+    // Authentication & RBAC Helper Functions (Custom Claims Only)
+    // -------------------------------------------------------------------------
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isSuperAdmin() {
+      return isSignedIn() && request.auth.token.role == 'super_admin';
+    }
+
+    function isFinance() {
+      return isSuperAdmin();
+    }
+
+    function isSupport() {
+      return isSuperAdmin();
+    }
+
+    function isAdmin() {
+      return isSuperAdmin();
+    }
+
+    function isOwner(uid) {
+      return isSignedIn() && request.auth.uid == uid;
+    }
+
+    // -------------------------------------------------------------------------
+    // Users Collection
+    // Users may read their own document and edit ONLY harmless profile fields.
+    // Balances, hens, eggs, role, ban status, referrals, and totals are
+    // mutated EXCLUSIVELY by Cloud Functions using the Admin SDK.
+    // -------------------------------------------------------------------------
+    match /users/{uid} {
+      allow read: if isOwner(uid) || isAdmin();
+
+      // Initial profile creation must be handled by a Cloud Function (or strictly locked)
+      allow create: if false;
+
+      allow update: if isOwner(uid)
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+          'displayName',
+          'phone',
+          'bio',
+          'preferences',
+          'updatedAt'
+        ]);
+
+      allow delete: if false;
+
+      // Saved payout accounts: users can add/remove their own payout destinations
+      match /payoutAccounts/{accountId} {
+        allow read: if isOwner(uid) || isAdmin();
+        allow create: if isOwner(uid)
+          && request.resource.data.keys().hasAll(['provider', 'accountTitle', 'accountNumber', 'createdAt'])
+          && request.resource.data.provider in ['easypaisa', 'jazzcash', 'sadapay', 'nayapay', 'bank']
+          && request.resource.data.accountTitle is string
+          && request.resource.data.accountNumber is string;
+        allow delete: if isOwner(uid) || isSuperAdmin();
+        allow update: if false;
+      }
+
+      // Personal notifications: users can only flip `read: true`
+      match /notifications/{notifId} {
+        allow read: if isOwner(uid) || isAdmin();
+        allow update: if isOwner(uid)
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['read']);
+        allow create, delete: if false;
+      }
+
+      // Private admin notes (never visible to the user)
+      match /adminNotes/{noteId} {
+        allow read, create, update: if isAdmin();
+        allow delete: if isSuperAdmin();
+      }
+    }
+
+    // -------------------------------------------------------------------------
+    // Deposits
+    // Users submit ONLY Pending requests; status/approval is Cloud Function only.
+    // -------------------------------------------------------------------------
+    match /deposits/{depositId} {
+      allow read: if (isSignedIn() && resource.data.uid == request.auth.uid) || isAdmin();
+      allow create: if isSignedIn()
+        && request.resource.data.uid == request.auth.uid
+        && request.resource.data.status == 'Pending'
+        && request.resource.data.amount is number
+        && request.resource.data.amount > 0
+        && request.resource.data.tid is string
+        && request.resource.data.tid.size() >= 4;
+      allow update, delete: if false; // Processed exclusively by Cloud Functions
+    }
+
+    // -------------------------------------------------------------------------
+    // Withdrawals
+    // Requested via `requestWithdrawal` Cloud Function so balance is held
+    // inside a Firestore transaction atomically.
+    // -------------------------------------------------------------------------
+    match /withdrawals/{withdrawalId} {
+      allow read: if (isSignedIn() && resource.data.uid == request.auth.uid) || isAdmin();
+      allow create, update, delete: if false;
+    }
+
+    // -------------------------------------------------------------------------
+    // Hen Catalog & Payment Methods (Live Sync to User Panel)
+    // -------------------------------------------------------------------------
+    match /henCatalog/{planId} {
+      allow read: if true;
+      allow write: if isFinance();
+    }
+
+    match /paymentMethods/{methodId} {
+      allow read: if true;
+      allow write: if isFinance();
+    }
+
+    // -------------------------------------------------------------------------
+    // Announcements & Banners
+    // -------------------------------------------------------------------------
+    match /announcements/{announcementId} {
+      allow read: if resource.data.enabled == true || isAdmin();
+      allow write: if isAdmin();
+    }
+
+    // -------------------------------------------------------------------------
+    // Referral Level Config
+    // -------------------------------------------------------------------------
+    match /referralLevels/{levelId} {
+      allow read: if isSignedIn();
+      allow write: if isSuperAdmin();
+    }
+
+    // -------------------------------------------------------------------------
+    // Support Tickets (including Ban Appeals)
+    // -------------------------------------------------------------------------
+    match /supportTickets/{ticketId} {
+      allow read: if (isSignedIn() && resource.data.uid == request.auth.uid) || isAdmin();
+      allow create: if isSignedIn()
+        && request.resource.data.uid == request.auth.uid
+        && request.resource.data.status == 'open'
+        && request.resource.data.subject is string
+        && request.resource.data.category in ['general', 'payment', 'ban_appeal', 'referral'];
+      allow update: if isAdmin()
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+          'status',
+          'updatedAt',
+          'lastReplyAt',
+          'assignedTo'
+        ]);
+      allow delete: if false;
+
+      match /messages/{msgId} {
+        allow read: if (isSignedIn() && get(/databases/$(database)/documents/supportTickets/$(ticketId)).data.uid == request.auth.uid)
+          || isAdmin();
+        allow create: if isSignedIn()
+          && (
+            (request.resource.data.senderRole == 'user'
+              && request.resource.data.senderUid == request.auth.uid
+              && get(/databases/$(database)/documents/supportTickets/$(ticketId)).data.uid == request.auth.uid)
+            || (request.resource.data.senderRole == 'admin' && isAdmin())
+          )
+          && request.resource.data.text is string
+          && request.resource.data.text.size() >= 1
+          && request.resource.data.text.size() <= 2000;
+        allow update, delete: if false;
+      }
+    }
+
+    // -------------------------------------------------------------------------
+    // Settings & Maintenance Mode
+    // `settings/public` holds non-secret app info, limits, rates & maintenance flag.
+    // -------------------------------------------------------------------------
+    match /settings/public {
+      allow read: if true;
+      allow write: if isSuperAdmin();
+    }
+
+    match /settings/{docId} {
+      allow read: if isAdmin();
+      allow write: if isSuperAdmin();
+    }
+
+    // -------------------------------------------------------------------------
+    // Immutable Ledger & Audit Logs (Append-only by Cloud Functions)
+    // -------------------------------------------------------------------------
+    match /ledger/{entryId} {
+      allow read: if (isSignedIn() && resource.data.uid == request.auth.uid) || isFinance();
+      allow write: if false;
+    }
+
+    match /auditLogs/{logId} {
+      allow read: if isAdmin();
+      allow write: if false;
+    }
+
+    // -------------------------------------------------------------------------
+    // Deny everything else by default
+    // -------------------------------------------------------------------------
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}
