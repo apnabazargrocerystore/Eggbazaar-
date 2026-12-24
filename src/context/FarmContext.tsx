@@ -454,6 +454,25 @@ function sanitizeFarmState(parsed: Partial<FarmState>): FarmState {
           (a) => a.id !== 'acct-demo-1'
         );
 
+    const hasLegacyDummyDepositAccounts =
+      !Array.isArray(parsed.depositAccounts) ||
+      parsed.depositAccounts.length === 0 ||
+      parsed.depositAccounts.some(
+        (a) =>
+          !a ||
+          a.accountNumber === '0345-5550199' ||
+          a.accountNumber === '0301-5550188' ||
+          a.accountNumber === '0215-0105550199' ||
+          a.tillValue === '98245102' ||
+          a.tillValue === '77412065' ||
+          a.tillValue === 'PK36MEZN0002150105550199' ||
+          (a.accountTitle ?? '').trim().toLowerCase() === 'eggbazaar official' ||
+          (a.accountTitle ?? '').trim().toLowerCase() === 'eggbazaar enterprises'
+      );
+    const cleanedDepositAccounts = hasLegacyDummyDepositAccounts
+      ? INITIAL_FARM_STATE.depositAccounts
+      : parsed.depositAccounts ?? INITIAL_FARM_STATE.depositAccounts;
+
     if (needsCleanLaunchWipe) {
       return {
         ...INITIAL_FARM_STATE,
@@ -479,10 +498,7 @@ function sanitizeFarmState(parsed: Partial<FarmState>): FarmState {
             ? parsed.desiEggRate
             : DESI_EGG_MARKET_RATE,
         pricingVersion: PRICING_VERSION,
-        depositAccounts:
-          Array.isArray(parsed.depositAccounts) && parsed.depositAccounts.length > 0
-            ? parsed.depositAccounts
-            : INITIAL_FARM_STATE.depositAccounts,
+        depositAccounts: cleanedDepositAccounts,
         adminSettings: {
           ...INITIAL_FARM_STATE.adminSettings,
           ...(parsed.adminSettings ?? {}),
@@ -557,9 +573,7 @@ function sanitizeFarmState(parsed: Partial<FarmState>): FarmState {
                 ? parsed.referrals.inviteUrl
                 : buildReferralInviteUrl(parsed.profile?.username),
           },
-      depositAccounts: Array.isArray(parsed.depositAccounts) && parsed.depositAccounts.length > 0
-        ? parsed.depositAccounts
-        : INITIAL_FARM_STATE.depositAccounts,
+      depositAccounts: cleanedDepositAccounts,
       adminUsers: (Array.isArray(parsed.adminUsers) ? parsed.adminUsers : []).filter(
         (u) =>
           u &&

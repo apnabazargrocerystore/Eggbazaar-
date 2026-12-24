@@ -4,6 +4,9 @@ import eggBasketImg from '../assets/images/icon_3d_egg_basket_1797888307423.jpg'
 import farmHouseImg from '../assets/images/icon_3d_farm_house_1797888308004.jpg';
 import coinsEggsImg from '../assets/images/icon_3d_coins_eggs_1797888308224.jpg';
 import giftBoxImg from '../assets/images/icon_3d_gift_box_1797888308861.jpg';
+import qrJazzcashImg from '../assets/images/qr_jazzcash.jpg';
+import qrZindigiImg from '../assets/images/qr_zindigi.jpg';
+import qrAikImg from '../assets/images/qr_aik.jpg';
 import type { DepositAccountConfig, FarmState, PayoutProvider } from '../types/farm';
 
 export const PAYOUT_PROVIDERS: {
@@ -40,41 +43,49 @@ export const PAYOUT_PROVIDERS: {
 
 export const DEPOSIT_ACCOUNTS: DepositAccountConfig[] = [
   {
-    id: 'easypaisa',
-    label: 'EasyPaisa',
-    accountTitle: 'EggBazaar Official',
-    accountNumber: '0345-5550199',
-    tillLabel: 'EasyPaisa Till ID',
-    tillValue: '98245102',
-    instructions: 'Send the exact amount via EasyPaisa app or scan the QR code, then enter your TID below.',
-    minAmount: 100,
-    maxAmount: 50000,
-    enabled: true,
-  },
-  {
     id: 'jazzcash',
     label: 'JazzCash',
-    accountTitle: 'EggBazaar Official',
-    accountNumber: '0301-5550188',
+    accountTitle: 'FAQIR Shop',
+    accountNumber: '',
+    bankName: 'Raast · Merchant QR',
     tillLabel: 'JazzCash Till ID',
-    tillValue: '77412065',
-    instructions: 'Transfer via JazzCash mobile account or scan the QR code, then paste the transaction ID (TID).',
+    tillValue: '985319883',
+    instructions:
+      'Scan the JazzCash Raast QR code OR dial *786*10# and enter Till ID 985319883, then submit your TID below.',
     minAmount: 100,
     maxAmount: 50000,
     enabled: true,
+    qrDataUrl: qrJazzcashImg,
   },
   {
-    id: 'bank',
-    label: 'Bank Transfer',
-    accountTitle: 'EggBazaar Enterprises',
-    bankName: 'Meezan Bank',
-    accountNumber: '0215-0105550199',
-    tillLabel: 'IBAN',
-    tillValue: 'PK36MEZN0002150105550199',
-    instructions: 'Send via IBFT / Raast to the bank account or scan the QR code, then enter the reference TID.',
-    minAmount: 500,
+    id: 'zindigi',
+    label: 'Zindigi',
+    accountTitle: 'Faqir Muhammad',
+    accountNumber: '',
+    bankName: 'JS Bank · Raast QR',
+    tillLabel: 'IBAN (Masked)',
+    tillValue: 'PK31JSBL***********0425',
+    instructions:
+      'Scan the Zindigi (JS Bank) Raast QR code from any banking or wallet app to pay instantly, then submit your TID below.',
+    minAmount: 100,
+    maxAmount: 100000,
+    enabled: true,
+    qrDataUrl: qrZindigiImg,
+  },
+  {
+    id: 'aik',
+    label: 'Aik',
+    accountTitle: 'Faqir Muhammad',
+    accountNumber: '',
+    bankName: 'BankIslami · Raast QR',
+    tillLabel: 'IBAN (Masked)',
+    tillValue: 'PK***********0425',
+    instructions:
+      'Scan the Aik (BankIslami) Raast QR code from any banking or wallet app to pay instantly, then submit your TID below.',
+    minAmount: 100,
     maxAmount: 250000,
     enabled: true,
+    qrDataUrl: qrAikImg,
   },
 ];
 
