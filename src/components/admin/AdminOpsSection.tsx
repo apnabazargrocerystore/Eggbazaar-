@@ -75,8 +75,8 @@ export function AdminOpsSection({ mode, isSuperAdmin, onConfirm }: Props) {
 
   // Settings & Maintenance
   const [appName, setAppName] = useState(state.adminSettings.appName ?? 'EggBazaar');
-  const [minDep, setMinDep] = useState(String(state.adminSettings.minDeposit ?? 100));
-  const [maxDep, setMaxDep] = useState(String(state.adminSettings.maxDeposit ?? 100000));
+  const [minDep, setMinDep] = useState(String(state.adminSettings.minDeposit ?? 700));
+  const [maxDep, setMaxDep] = useState(String(state.adminSettings.maxDeposit ?? 0));
   const [minWd, setMinWd] = useState(String(state.adminSettings.minWithdraw ?? 100));
   const [maxWd, setMaxWd] = useState(String(state.adminSettings.maxWithdraw ?? 100000));
   const [feePct, setFeePct] = useState(String(state.adminSettings.withdrawFeePercent ?? 0));
@@ -518,8 +518,8 @@ export function AdminOpsSection({ mode, isSuperAdmin, onConfirm }: Props) {
           e.preventDefault();
           updateAdminSettings({
             appName,
-            minDeposit: Number(minDep) || 100,
-            maxDeposit: Number(maxDep) || 100000,
+            minDeposit: Math.max(1, Number(minDep) || 700),
+            maxDeposit: Math.max(0, Number(maxDep) || 0),
             minWithdraw: Number(minWd) || 100,
             maxWithdraw: Number(maxWd) || 100000,
             withdrawFeePercent: Math.max(0, Math.min(25, Number(feePct) || 0)),
@@ -535,7 +535,7 @@ export function AdminOpsSection({ mode, isSuperAdmin, onConfirm }: Props) {
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5 text-xs">
           <label className="flex flex-col gap-1"><span className="font-bold text-slate-500 inline-flex items-center gap-1"><Tag className="w-3 h-3" /> App Name</span><input value={appName} onChange={(e) => setAppName(e.target.value)} className="px-3 py-2.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950" /></label>
           <label className="flex flex-col gap-1"><span className="font-bold text-slate-500 inline-flex items-center gap-1"><ArrowDownLeft className="w-3 h-3 text-emerald-600" /> Min Deposit</span><input type="number" value={minDep} onChange={(e) => setMinDep(e.target.value)} className="px-3 py-2.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950" /></label>
-          <label className="flex flex-col gap-1"><span className="font-bold text-slate-500 inline-flex items-center gap-1"><ArrowDownLeft className="w-3 h-3 text-emerald-600" /> Max Deposit</span><input type="number" value={maxDep} onChange={(e) => setMaxDep(e.target.value)} className="px-3 py-2.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950" /></label>
+          <label className="flex flex-col gap-1"><span className="font-bold text-slate-500 inline-flex items-center gap-1"><ArrowDownLeft className="w-3 h-3 text-emerald-600" /> Max Deposit (0 = Unlimited)</span><input type="number" min={0} value={maxDep} onChange={(e) => setMaxDep(e.target.value)} className="px-3 py-2.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950" /></label>
           <label className="flex flex-col gap-1"><span className="font-bold text-slate-500 inline-flex items-center gap-1"><ArrowUpRight className="w-3 h-3 text-orange-600" /> Min Withdraw</span><input type="number" value={minWd} onChange={(e) => setMinWd(e.target.value)} className="px-3 py-2.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950" /></label>
           <label className="flex flex-col gap-1"><span className="font-bold text-slate-500 inline-flex items-center gap-1"><ArrowUpRight className="w-3 h-3 text-orange-600" /> Max Withdraw</span><input type="number" value={maxWd} onChange={(e) => setMaxWd(e.target.value)} className="px-3 py-2.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950" /></label>
           <label className="flex flex-col gap-1"><span className="font-bold text-slate-500 inline-flex items-center gap-1"><Percent className="w-3 h-3 text-pink-600" /> Withdraw Fee (%)</span><input type="number" value={feePct} onChange={(e) => setFeePct(e.target.value)} className="px-3 py-2.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950" /></label>

@@ -474,14 +474,41 @@ function sanitizeFarmState(parsed: Partial<FarmState>): FarmState {
         ? INITIAL_FARM_STATE.depositAccounts
         : parsed.depositAccounts ?? INITIAL_FARM_STATE.depositAccounts
     ).map((a) => {
-      if (a.id === 'zindigi' && a.tillValue === 'PK31JSBL***********0425') {
-        return { ...a, tillLabel: 'IBAN', tillValue: 'PK31JSBL9999903177730425' };
+      let next = a;
+      if (next.id === 'zindigi' && next.tillValue === 'PK31JSBL***********0425') {
+        next = { ...next, tillLabel: 'IBAN', tillValue: 'PK31JSBL9999903177730425' };
       }
-      if (a.id === 'aik' && a.tillValue === 'PK***********0425') {
-        return { ...a, tillLabel: 'IBAN', tillValue: 'PK10BKIP9999903177730425' };
+      if (next.id === 'aik' && next.tillValue === 'PK***********0425') {
+        next = { ...next, tillLabel: 'IBAN', tillValue: 'PK10BKIP9999903177730425' };
       }
-      return a;
+      if (
+        (next.id === 'jazzcash' || next.id === 'zindigi' || next.id === 'aik') &&
+        (next.minAmount === 100 ||
+          next.maxAmount === 50000 ||
+          next.maxAmount === 100000 ||
+          next.maxAmount === 250000)
+      ) {
+        next = { ...next, minAmount: 700, maxAmount: 0 };
+      }
+      return next;
     });
+    const rawSettings = parsed.adminSettings ?? INITIAL_FARM_STATE.adminSettings;
+    const cleanedAdminSettings = {
+      ...INITIAL_FARM_STATE.adminSettings,
+      ...rawSettings,
+      minDeposit:
+        !rawSettings.minDeposit || rawSettings.minDeposit === 100
+          ? 700
+          : rawSettings.minDeposit,
+      maxDeposit:
+        rawSettings.maxDeposit === 100000 || rawSettings.maxDeposit === 500000
+          ? 0
+          : (rawSettings.maxDeposit ?? 0),
+      maintenance: {
+        ...INITIAL_FARM_STATE.adminSettings.maintenance!,
+        ...(rawSettings.maintenance ?? {}),
+      },
+    };
 
     if (needsCleanLaunchWipe) {
       return {
@@ -509,14 +536,7 @@ function sanitizeFarmState(parsed: Partial<FarmState>): FarmState {
             : DESI_EGG_MARKET_RATE,
         pricingVersion: PRICING_VERSION,
         depositAccounts: cleanedDepositAccounts,
-        adminSettings: {
-          ...INITIAL_FARM_STATE.adminSettings,
-          ...(parsed.adminSettings ?? {}),
-          maintenance: {
-            ...INITIAL_FARM_STATE.adminSettings.maintenance!,
-            ...(parsed.adminSettings?.maintenance ?? {}),
-          },
-        },
+        adminSettings: cleanedAdminSettings,
         adminAccounts: INITIAL_FARM_STATE.adminAccounts,
         henCatalog:
           Array.isArray(parsed.henCatalog) && parsed.henCatalog.length > 0
@@ -602,14 +622,7 @@ function sanitizeFarmState(parsed: Partial<FarmState>): FarmState {
       withdrawalRequests: (Array.isArray(parsed.withdrawalRequests) ? parsed.withdrawalRequests : []).filter(
         (w) => w && !LEGACY_DUMMY_WITHDRAWAL_IDS.has(w.id)
       ),
-      adminSettings: {
-        ...INITIAL_FARM_STATE.adminSettings,
-        ...(parsed.adminSettings ?? {}),
-        maintenance: {
-          ...INITIAL_FARM_STATE.adminSettings.maintenance!,
-          ...(parsed.adminSettings?.maintenance ?? {}),
-        },
-      },
+      adminSettings: cleanedAdminSettings,
       adminAccounts: INITIAL_FARM_STATE.adminAccounts,
       auditLogs: (Array.isArray(parsed.auditLogs) ? parsed.auditLogs : []).filter(
         (l) => l && !LEGACY_DUMMY_AUDIT_IDS.has(l.id)
@@ -2340,8 +2353,8 @@ export function FarmProvider({ children }: { children: React.ReactNode }) {
       }
 
       const cleanAmt = Math.floor(input.amount);
-      const minDep = method.minAmount ?? state.adminSettings.minDeposit ?? 100;
-      const maxDep = method.maxAmount ?? state.adminSettings.maxDeposit ?? 500000;
+      const minDep = method.minAmount ?? state.adminSettings.minDeposit ?? 700;
+      const maxDep = method.maxAmount ?? state.adminSettings.maxDeposit ?? 0;
       const cleanTid = input.tid.trim();
       const cleanSenderName = input.senderName?.trim() || undefined;
       if (cleanAmt < minDep) {
@@ -2979,8 +2992,9 @@ export function FarmProvider({ children }: { children: React.ReactNode }) {
       if (account.accountNumber.trim().length < 5) {
         return { ok: false, message: 'Please enter a valid account or mobile number.' };
       }
-      const cleanMin = Math.max(1, Math.floor(account.minAmount ?? 100));
-      const cleanMax = Math.max(cleanMin, Math.floor(account.maxAmount ?? 100000));
+      const cleanMin = Math.max(1, Math.floor(account.minAmount ?? 700));
+      const rawMax = Math.floor(account.maxAmount ?? 0);
+      const cleanMax = rawMax > 0 ? Math.max(cleanMin, rawMax) : 0;
 
       setState((prev) => {
         const old = prev.depositAccounts.find((a) => a.id === account.id);
@@ -3302,8 +3316,9 @@ export function FarmProvider({ children }: { children: React.ReactNode }) {
       if (account.accountNumber.trim().length < 5) {
         return { ok: false, message: 'Enter a valid account or mobile number.' };
       }
-      const cleanMin = Math.max(1, Math.floor(account.minAmount ?? 100));
-      const cleanMax = Math.max(cleanMin, Math.floor(account.maxAmount ?? 100000));
+      const cleanMin = Math.max(1, Math.floor(account.minAmount ?? 700));
+      const rawMax = Math.floor(account.maxAmount ?? 0);
+      const cleanMax = rawMax > 0 ? Math.max(cleanMin, rawMax) : 0;
       const newId = `pm-${Date.now()}`;
       const newMethod: DepositAccountConfig = {
         ...account,

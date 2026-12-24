@@ -133,8 +133,8 @@ export function AdminGrowthSection({ mode, canEdit, onConfirm }: Props) {
                   tillLabel: 'Till ID / IBAN',
                   tillValue: '',
                   instructions: 'Send payment and enter your TID.',
-                  minAmount: 100,
-                  maxAmount: 50000,
+                  minAmount: 700,
+                  maxAmount: 0,
                   enabled: true,
                 })
               }
@@ -195,7 +195,8 @@ export function AdminGrowthSection({ mode, canEdit, onConfirm }: Props) {
                   </div>
                   <p className="text-[11px] text-slate-500 inline-flex items-center gap-1">
                     <Wallet className="w-3 h-3 shrink-0" aria-hidden="true" />
-                    Min {formatRupees(m.minAmount ?? 100)} · Max {formatRupees(m.maxAmount ?? 100000)}
+                    Min {formatRupees(m.minAmount ?? 700)} · Max{' '}
+                    {(m.maxAmount ?? 0) > 0 ? formatRupees(m.maxAmount!) : 'Unlimited'}
                   </p>
                 </div>
 
@@ -302,11 +303,11 @@ export function AdminGrowthSection({ mode, canEdit, onConfirm }: Props) {
               <div className="grid grid-cols-2 gap-2.5">
                 <label className="flex flex-col gap-1">
                   <span className="font-bold text-slate-600 dark:text-slate-300">Min (PKR)</span>
-                  <input type="number" value={pmDraft.minAmount ?? 100} onChange={(e) => setPmDraft({ ...pmDraft, minAmount: Number(e.target.value) })} className="px-3 py-2.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950" />
+                  <input type="number" value={pmDraft.minAmount ?? 700} onChange={(e) => setPmDraft({ ...pmDraft, minAmount: Number(e.target.value) })} className="px-3 py-2.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950" />
                 </label>
                 <label className="flex flex-col gap-1">
-                  <span className="font-bold text-slate-600 dark:text-slate-300">Max (PKR)</span>
-                  <input type="number" value={pmDraft.maxAmount ?? 50000} onChange={(e) => setPmDraft({ ...pmDraft, maxAmount: Number(e.target.value) })} className="px-3 py-2.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950" />
+                  <span className="font-bold text-slate-600 dark:text-slate-300">Max (0 = Unlimited)</span>
+                  <input type="number" min={0} value={pmDraft.maxAmount ?? 0} onChange={(e) => setPmDraft({ ...pmDraft, maxAmount: Number(e.target.value) })} className="px-3 py-2.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950" />
                 </label>
               </div>
               <label className="flex flex-col gap-1">

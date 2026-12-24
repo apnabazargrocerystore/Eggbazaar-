@@ -13,7 +13,6 @@ import {
   Maximize2,
   ShieldCheck,
   Smartphone,
-  User,
   Wallet,
   X,
   XCircle,
@@ -29,7 +28,7 @@ interface DepositScreenProps {
   onNavigate: (screen: ScreenId) => void;
 }
 
-const DEPOSIT_PRESETS = [450, 900, 1500, 2500, 5000];
+const DEPOSIT_PRESETS = [700, 1000, 2000, 5000, 10000];
 
 export function DepositScreen({ onNavigate }: DepositScreenProps) {
   const {
@@ -44,10 +43,8 @@ export function DepositScreen({ onNavigate }: DepositScreenProps) {
   const [selectedProvider, setSelectedProvider] = useState<string>(
     enabledAccounts[0]?.id ?? state.depositAccounts[0]?.id ?? ''
   );
-  const [amountInput, setAmountInput] = useState<string>('900');
+  const [amountInput, setAmountInput] = useState<string>('700');
   const [tid, setTid] = useState<string>('');
-  const [senderName, setSenderName] = useState<string>('');
-  const [senderNumber, setSenderNumber] = useState<string>('');
   const [formError, setFormError] = useState<string | null>(null);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [zoomedQr, setZoomedQr] = useState<{ src: string; label: string } | null>(null);
@@ -62,8 +59,8 @@ export function DepositScreen({ onNavigate }: DepositScreenProps) {
   const depositsPaused = state.adminSettings.depositsEnabled === false;
   const selectedAccount =
     enabledAccounts.find((a) => a.id === selectedProvider) ?? enabledAccounts[0] ?? null;
-  const liveMinDeposit = selectedAccount?.minAmount ?? state.adminSettings.minDeposit ?? 100;
-  const liveMaxDeposit = selectedAccount?.maxAmount ?? state.adminSettings.maxDeposit ?? 500000;
+  const liveMinDeposit = selectedAccount?.minAmount ?? state.adminSettings.minDeposit ?? 700;
+  const liveMaxDeposit = selectedAccount?.maxAmount ?? state.adminSettings.maxDeposit ?? 0;
   const parsedAmount = Math.max(0, Math.floor(Number(amountInput) || 0));
   const pendingCount = state.depositRequests.filter((r) => r.status === 'Pending').length;
 
@@ -98,8 +95,8 @@ export function DepositScreen({ onNavigate }: DepositScreenProps) {
       amount: parsedAmount,
       provider: selectedProvider,
       tid,
-      senderName,
-      senderNumber,
+      senderName: state.profile.displayName || undefined,
+      senderNumber: state.profile.phone || undefined,
       receivingAccount: selectedAccount
         ? [selectedAccount.accountTitle, selectedAccount.accountNumber || selectedAccount.tillValue]
             .filter(Boolean)
@@ -111,8 +108,6 @@ export function DepositScreen({ onNavigate }: DepositScreenProps) {
       return;
     }
     setTid('');
-    setSenderName('');
-    setSenderNumber('');
   };
 
   return (
@@ -179,7 +174,7 @@ export function DepositScreen({ onNavigate }: DepositScreenProps) {
             <div className="px-3.5 py-2 rounded-2xl bg-surface-container-lowest border border-outline text-center">
               <p className="text-[11px] font-bold text-on-surface-variant">Max Deposit</p>
               <p className="font-headline text-lg text-on-surface tabular-nums leading-tight">
-                {formatRupees(liveMaxDeposit)}
+                {liveMaxDeposit > 0 ? formatRupees(liveMaxDeposit) : 'Unlimited'}
               </p>
             </div>
           </div>
@@ -229,14 +224,14 @@ export function DepositScreen({ onNavigate }: DepositScreenProps) {
                 <input
                   id="deposit-amount"
                   type="number"
-                  min={100}
+                  min={liveMinDeposit}
                   step={50}
                   value={amountInput}
                   onChange={(e) => {
                     setAmountInput(e.target.value);
                     setFormError(null);
                   }}
-                  placeholder="900"
+                  placeholder="700"
                   className="w-full pl-12 pr-4 py-3 rounded-2xl bg-surface-container-lowest border-2 border-outline font-headline text-xl text-on-surface tabular-nums focus:outline-none focus:border-primary focus:ring-2 focus:ring-primary/20 transition"
                 />
               </div>
@@ -498,78 +493,30 @@ export function DepositScreen({ onNavigate }: DepositScreenProps) {
               </h2>
             </div>
 
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-              <div className="flex flex-col gap-1.5 sm:col-span-2">
-                <label
-                  htmlFor="deposit-sender-name"
-                  className="text-xs font-bold text-on-surface-variant"
-                >
-                  Account Holder Name *
-                </label>
-                <div className="relative">
-                  <User
-                    className="w-4 h-4 text-primary absolute left-3.5 top-1/2 -translate-y-1/2"
-                    aria-hidden="true"
-                  />
-                  <input
-                    id="deposit-sender-name"
-                    type="text"
-                    value={senderName}
-                    onChange={(e) => {
-                      setSenderName(e.target.value);
-                      setFormError(null);
-                    }}
-                    placeholder="e.g. Muhammad Ali (name on your EasyPaisa/Bank account)"
-                    className="w-full pl-10 pr-3.5 py-2.5 rounded-2xl bg-surface-container-lowest border-2 border-outline text-sm font-bold text-on-surface focus:outline-none focus:border-primary focus:ring-2 focus:ring-primary/20 transition"
-                  />
-                </div>
+            <div className="flex flex-col gap-1.5">
+              <label htmlFor="deposit-tid" className="text-xs font-bold text-on-surface-variant">
+                Transaction / Till ID (TID) *
+              </label>
+              <div className="relative">
+                <Hash
+                  className="w-4 h-4 text-primary absolute left-3.5 top-1/2 -translate-y-1/2"
+                  aria-hidden="true"
+                />
+                <input
+                  id="deposit-tid"
+                  type="text"
+                  value={tid}
+                  onChange={(e) => {
+                    setTid(e.target.value);
+                    setFormError(null);
+                  }}
+                  placeholder="e.g. TID-98451230"
+                  className="w-full pl-10 pr-3.5 py-3 rounded-2xl bg-surface-container-lowest border-2 border-outline font-mono text-sm font-bold text-on-surface focus:outline-none focus:border-primary focus:ring-2 focus:ring-primary/20 transition"
+                />
               </div>
-
-              <div className="flex flex-col gap-1.5">
-                <label htmlFor="deposit-tid" className="text-xs font-bold text-on-surface-variant">
-                  Transaction / Till ID (TID) *
-                </label>
-                <div className="relative">
-                  <Hash
-                    className="w-4 h-4 text-primary absolute left-3.5 top-1/2 -translate-y-1/2"
-                    aria-hidden="true"
-                  />
-                  <input
-                    id="deposit-tid"
-                    type="text"
-                    value={tid}
-                    onChange={(e) => {
-                      setTid(e.target.value);
-                      setFormError(null);
-                    }}
-                    placeholder="e.g. TID-98451230"
-                    className="w-full pl-10 pr-3.5 py-2.5 rounded-2xl bg-surface-container-lowest border-2 border-outline font-mono text-sm font-bold text-on-surface focus:outline-none focus:border-primary focus:ring-2 focus:ring-primary/20 transition"
-                  />
-                </div>
-              </div>
-
-              <div className="flex flex-col gap-1.5">
-                <label
-                  htmlFor="deposit-sender"
-                  className="text-xs font-bold text-on-surface-variant"
-                >
-                  Your Sender Account Number
-                </label>
-                <div className="relative">
-                  <Smartphone
-                    className="w-4 h-4 text-primary absolute left-3.5 top-1/2 -translate-y-1/2"
-                    aria-hidden="true"
-                  />
-                  <input
-                    id="deposit-sender"
-                    type="text"
-                    value={senderNumber}
-                    onChange={(e) => setSenderNumber(e.target.value)}
-                    placeholder="03XX-XXXXXXX"
-                    className="w-full pl-10 pr-3.5 py-2.5 rounded-2xl bg-surface-container-lowest border-2 border-outline font-mono text-sm font-bold text-on-surface focus:outline-none focus:border-primary focus:ring-2 focus:ring-primary/20 transition"
-                  />
-                </div>
-              </div>
+              <p className="text-[11px] font-bold text-on-surface-variant px-1">
+                Only enter your payment TID — your registered account name and number are attached automatically.
+              </p>
             </div>
 
             {formError && (
