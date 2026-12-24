@@ -112,7 +112,7 @@ export function TeamRewardsScreen({ onNavigate }: TeamRewardsScreenProps) {
 
       {/* CLAIM ALL READY REWARDS BANNER */}
       <section aria-label="Claim Referral Rewards">
-        <article className="rounded-[28px] pinkcoop-card p-5 sm:p-6 flex flex-col md:flex-row md:items-center md:justify-between gap-4">
+        <article className="rounded-[28px] pinkcoop-card p-5 sm:p-6 flex flex-col lg:flex-row lg:items-center lg:justify-between gap-4 min-w-0">
           <div className="flex items-start gap-3.5 min-w-0">
             <div className="w-14 h-14 rounded-2xl overflow-hidden pinkcoop-icon-ring bg-surface-container-lowest shrink-0 flex items-center justify-center">
               {hasAnyReady ? (
@@ -150,7 +150,7 @@ export function TeamRewardsScreen({ onNavigate }: TeamRewardsScreenProps) {
             type="button"
             disabled={!hasAnyReady}
             onClick={() => claimReferralRewards('all')}
-            className={`w-full md:w-auto shrink-0 inline-flex items-center justify-center gap-2 px-6 py-3.5 rounded-2xl font-title text-[15px] font-bold transition ${
+            className={`w-full lg:w-auto shrink-0 inline-flex items-center justify-center gap-2 px-6 py-3.5 rounded-2xl font-title text-[15px] font-bold transition whitespace-nowrap ${
               hasAnyReady
                 ? 'pinkcoop-btn-lime cursor-pointer'
                 : 'bg-surface-container-high text-on-surface-variant/70 border-2 border-outline cursor-not-allowed'
@@ -163,11 +163,11 @@ export function TeamRewardsScreen({ onNavigate }: TeamRewardsScreenProps) {
       </section>
 
       {/* 3 REFERRAL MILESTONE REWARD CARDS */}
-      <section aria-label="Referral Milestone Rewards" className="grid grid-cols-1 md:grid-cols-3 gap-4">
+      <section aria-label="Referral Milestone Rewards" className="grid grid-cols-1 lg:grid-cols-3 gap-4">
         {/* 1. Free Eggs Milestone */}
-        <article className="rounded-[24px] pinkcoop-card-soft p-4 sm:p-5 flex flex-col justify-between gap-4 border-2 border-white">
-          <div className="flex flex-col gap-3">
-            <div className="flex items-start justify-between gap-2">
+        <article className="rounded-[24px] pinkcoop-card-soft p-4 sm:p-5 flex flex-col justify-between gap-4 border-2 border-white min-w-0 overflow-hidden">
+          <div className="flex flex-col gap-3 min-w-0">
+            <div className="flex items-start justify-between gap-2 flex-wrap">
               <div className="w-12 h-12 rounded-2xl bg-surface-container-lowest border border-outline flex items-center justify-center text-primary shadow-sm shrink-0">
                 <Egg className="w-6 h-6" aria-hidden="true" />
               </div>
@@ -191,21 +191,21 @@ export function TeamRewardsScreen({ onNavigate }: TeamRewardsScreenProps) {
               </p>
             </div>
 
-            <div className="grid grid-cols-3 gap-1.5 text-center rounded-2xl bg-surface-container-lowest border border-outline p-2.5">
-              <div>
-                <p className="text-[10px] font-bold text-on-surface-variant uppercase">Earned</p>
+            <div className="grid grid-cols-3 gap-1.5 text-center rounded-2xl bg-surface-container-lowest border border-outline p-2.5 min-w-0">
+              <div className="min-w-0">
+                <p className="text-[10px] font-bold text-on-surface-variant uppercase truncate">Earned</p>
                 <p className="font-headline text-base font-bold text-on-surface tabular-nums">
                   {eligibleEggs}
                 </p>
               </div>
-              <div className="border-x border-outline-variant">
-                <p className="text-[10px] font-bold text-on-surface-variant uppercase">Claimed</p>
+              <div className="min-w-0 border-x border-outline-variant px-1">
+                <p className="text-[10px] font-bold text-on-surface-variant uppercase truncate">Claimed</p>
                 <p className="font-headline text-base font-bold text-on-surface-variant tabular-nums">
                   {alreadyClaimedEggs}
                 </p>
               </div>
-              <div>
-                <p className="text-[10px] font-bold text-emerald-700 uppercase">Ready</p>
+              <div className="min-w-0">
+                <p className="text-[10px] font-bold text-emerald-700 uppercase truncate">Ready</p>
                 <p className="font-headline text-base font-bold text-emerald-700 tabular-nums">
                   {claimableEggs}
                 </p>
@@ -238,9 +238,9 @@ export function TeamRewardsScreen({ onNavigate }: TeamRewardsScreenProps) {
         </article>
 
         {/* 2. Free Farmi Hen Milestone */}
-        <article className="rounded-[24px] pinkcoop-card-soft p-4 sm:p-5 flex flex-col justify-between gap-4 border-2 border-white">
-          <div className="flex flex-col gap-3">
-            <div className="flex items-start justify-between gap-2">
+        <article className="rounded-[24px] pinkcoop-card-soft p-4 sm:p-5 flex flex-col justify-between gap-4 border-2 border-white min-w-0 overflow-hidden">
+          <div className="flex flex-col gap-3 min-w-0">
+            <div className="flex items-start justify-between gap-2 flex-wrap">
               <div className="w-12 h-12 rounded-2xl overflow-hidden border border-white shadow-sm bg-surface-container-lowest shrink-0">
                 <AssetImg src={ASSETS.hen} alt="Free Farmi Hen" zoom className="w-full h-full" />
               </div>
@@ -267,9 +267,9 @@ export function TeamRewardsScreen({ onNavigate }: TeamRewardsScreenProps) {
             </div>
 
             <div className="flex flex-col gap-1.5">
-              <div className="flex items-center justify-between text-xs font-bold tabular-nums">
+              <div className="flex items-center justify-between gap-2 flex-wrap text-xs font-bold tabular-nums">
                 <span className="text-on-surface-variant">Progress</span>
-                <span className="text-on-surface">
+                <span className="text-on-surface whitespace-nowrap">
                   {Math.min(totalRefs, refsForFarmiHen)} / {refsForFarmiHen} Refs
                 </span>
               </div>
@@ -327,9 +327,9 @@ export function TeamRewardsScreen({ onNavigate }: TeamRewardsScreenProps) {
         </article>
 
         {/* 3. Free Desi Hen Milestone */}
-        <article className="rounded-[24px] pinkcoop-card-soft p-4 sm:p-5 flex flex-col justify-between gap-4 border-2 border-white">
-          <div className="flex flex-col gap-3">
-            <div className="flex items-start justify-between gap-2">
+        <article className="rounded-[24px] pinkcoop-card-soft p-4 sm:p-5 flex flex-col justify-between gap-4 border-2 border-white min-w-0 overflow-hidden">
+          <div className="flex flex-col gap-3 min-w-0">
+            <div className="flex items-start justify-between gap-2 flex-wrap">
               <div className="w-12 h-12 rounded-2xl overflow-hidden border-2 border-amber-200 shadow-sm bg-amber-50 shrink-0">
                 <AssetImg src={ASSETS.hen} alt="Free Desi Hen" zoom className="w-full h-full" />
               </div>
@@ -356,9 +356,9 @@ export function TeamRewardsScreen({ onNavigate }: TeamRewardsScreenProps) {
             </div>
 
             <div className="flex flex-col gap-1.5">
-              <div className="flex items-center justify-between text-xs font-bold tabular-nums">
+              <div className="flex items-center justify-between gap-2 flex-wrap text-xs font-bold tabular-nums">
                 <span className="text-on-surface-variant">Progress</span>
-                <span className="text-on-surface">
+                <span className="text-on-surface whitespace-nowrap">
                   {Math.min(totalRefs, refsForDesiHen)} / {refsForDesiHen} Refs
                 </span>
               </div>
