@@ -1,5 +1,11 @@
 import { initializeApp, getApps, getApp } from 'firebase/app';
-import { doc, getDocFromServer, getFirestore } from 'firebase/firestore';
+import {
+  doc,
+  getDoc,
+  getFirestore,
+  initializeFirestore,
+  type Firestore,
+} from 'firebase/firestore';
 
 // Firebase configuration provided by the project owner (eggbazar-4bf04)
 export const firebaseConfig = {
@@ -13,7 +19,19 @@ export const firebaseConfig = {
 };
 
 export const app = getApps().length > 0 ? getApp() : initializeApp(firebaseConfig);
-export const db = getFirestore(app);
+
+function createFirestoreClient(): Firestore {
+  try {
+    return initializeFirestore(app, {
+      experimentalAutoDetectLongPolling: true,
+      ignoreUndefinedProperties: true,
+    });
+  } catch {
+    return getFirestore(app);
+  }
+}
+
+export const db = createFirestoreClient();
 
 export enum OperationType {
   CREATE = 'create',
@@ -86,18 +104,23 @@ let connectionTested = false;
 export async function testFirestoreConnection(): Promise<boolean> {
   if (connectionTested) return true;
   connectionTested = true;
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    return false;
+  }
   try {
-    await getDocFromServer(doc(db, 'test', 'connection'));
+    await getDoc(doc(db, 'test', 'connection'));
     return true;
   } catch (error) {
-    if (error instanceof Error && error.message.includes('the client is offline')) {
-      console.warn('Firebase offline: please verify your Firebase project configuration.');
-    } else {
-      console.warn(
-        'Firebase connection check note:',
-        error instanceof Error ? error.message : String(error)
-      );
+    const code = (error as { code?: string } | null)?.code;
+    const message = error instanceof Error ? error.message : String(error);
+    if (
+      code === 'unavailable' ||
+      message.includes('the client is offline') ||
+      message.includes('Could not reach Cloud Firestore backend')
+    ) {
+      return false;
     }
+    console.warn('Firebase connection check note:', message);
     return false;
   }
 }

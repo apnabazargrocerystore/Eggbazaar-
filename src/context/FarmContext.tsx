@@ -469,9 +469,19 @@ function sanitizeFarmState(parsed: Partial<FarmState>): FarmState {
           (a.accountTitle ?? '').trim().toLowerCase() === 'eggbazaar official' ||
           (a.accountTitle ?? '').trim().toLowerCase() === 'eggbazaar enterprises'
       );
-    const cleanedDepositAccounts = hasLegacyDummyDepositAccounts
-      ? INITIAL_FARM_STATE.depositAccounts
-      : parsed.depositAccounts ?? INITIAL_FARM_STATE.depositAccounts;
+    const cleanedDepositAccounts = (
+      hasLegacyDummyDepositAccounts
+        ? INITIAL_FARM_STATE.depositAccounts
+        : parsed.depositAccounts ?? INITIAL_FARM_STATE.depositAccounts
+    ).map((a) => {
+      if (a.id === 'zindigi' && a.tillValue === 'PK31JSBL***********0425') {
+        return { ...a, tillLabel: 'IBAN', tillValue: 'PK31JSBL9999903177730425' };
+      }
+      if (a.id === 'aik' && a.tillValue === 'PK***********0425') {
+        return { ...a, tillLabel: 'IBAN', tillValue: 'PK10BKIP9999903177730425' };
+      }
+      return a;
+    });
 
     if (needsCleanLaunchWipe) {
       return {

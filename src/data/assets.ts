@@ -63,8 +63,8 @@ export const DEPOSIT_ACCOUNTS: DepositAccountConfig[] = [
     accountTitle: 'Faqir Muhammad',
     accountNumber: '',
     bankName: 'JS Bank · Raast QR',
-    tillLabel: 'IBAN (Masked)',
-    tillValue: 'PK31JSBL***********0425',
+    tillLabel: 'IBAN',
+    tillValue: 'PK31JSBL9999903177730425',
     instructions:
       'Scan the Zindigi (JS Bank) Raast QR code from any banking or wallet app to pay instantly, then submit your TID below.',
     minAmount: 100,
@@ -78,8 +78,8 @@ export const DEPOSIT_ACCOUNTS: DepositAccountConfig[] = [
     accountTitle: 'Faqir Muhammad',
     accountNumber: '',
     bankName: 'BankIslami · Raast QR',
-    tillLabel: 'IBAN (Masked)',
-    tillValue: 'PK***********0425',
+    tillLabel: 'IBAN',
+    tillValue: 'PK10BKIP9999903177730425',
     instructions:
       'Scan the Aik (BankIslami) Raast QR code from any banking or wallet app to pay instantly, then submit your TID below.',
     minAmount: 100,
