@@ -41,7 +41,7 @@ import {
 } from 'lucide-react';
 import { AssetImg } from '../components/AssetImg';
 import { useFarm } from '../context/FarmContext';
-import { ASSETS, OFFICIAL_CONTACT_LINKS, PAYOUT_PROVIDERS, formatRupees } from '../data/assets';
+import { ASSETS, OFFICIAL_CONTACT_LINKS, PAYOUT_PROVIDERS, buildReferralInviteUrl, formatRupees } from '../data/assets';
 import type { AccountPreferences, PayoutProvider, ScreenId } from '../types/farm';
 import type { SupportTab } from '../components/Overlays';
 
@@ -431,7 +431,7 @@ export function MyAccountScreen({ onNavigate, onOpenSupport }: MyAccountScreenPr
                     type="button"
                     onClick={() =>
                       handleCopy(
-                        state.referrals.inviteUrl,
+                        buildReferralInviteUrl(state.profile.username),
                         'invite-url',
                         'Invite link'
                       )

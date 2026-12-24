@@ -8,11 +8,12 @@ import {
   Egg,
   Gift,
   Lock,
+  Share2,
   Sparkles,
   Users,
 } from 'lucide-react';
 import { useFarm } from '../context/FarmContext';
-import { ASSETS } from '../data/assets';
+import { ASSETS, buildReferralInviteUrl } from '../data/assets';
 import type { ScreenId } from '../types/farm';
 import { AssetImg } from '../components/AssetImg';
 
@@ -66,10 +67,28 @@ export function TeamRewardsScreen({ onNavigate }: TeamRewardsScreenProps) {
   if (canClaimDesi) readyParts.push('1 Free Desi Hen');
   const hasAnyReady = readyParts.length > 0;
 
+  const liveInviteUrl = buildReferralInviteUrl(isAuthenticated ? state.profile.username : '');
+  const shareMessage = isAuthenticated
+    ? `Join EggBazaar and start your virtual hen farm! Buy hens, collect daily eggs, and earn rewards.\n${liveInviteUrl}`
+    : `Join EggBazaar!\n${liveInviteUrl}`;
+  const whatsappShareUrl = `https://wa.me/?text=${encodeURIComponent(shareMessage)}`;
+
   const handleCopy = () => {
-    const url = state.referrals.inviteUrl;
+    const url = liveInviteUrl;
     if (navigator.clipboard?.writeText) {
-      navigator.clipboard.writeText(url).catch(() => {});
+      navigator.clipboard.writeText(url).catch(() => {
+        const input = document.getElementById('referral-url-input') as HTMLInputElement | null;
+        if (input) {
+          input.select();
+          document.execCommand('copy');
+        }
+      });
+    } else {
+      const input = document.getElementById('referral-url-input') as HTMLInputElement | null;
+      if (input) {
+        input.select();
+        document.execCommand('copy');
+      }
     }
     setCopied(true);
     showToast('Referral link copied!', 'success');
@@ -430,27 +449,43 @@ export function TeamRewardsScreen({ onNavigate }: TeamRewardsScreenProps) {
                   id="referral-url-input"
                   type="text"
                   readOnly
-                  value={state.referrals.inviteUrl}
+                  value={liveInviteUrl}
                   onFocus={(e) => e.currentTarget.select()}
                   className="w-full px-4 py-3 rounded-2xl bg-surface-container-lowest text-on-surface border-2 border-outline font-mono text-xs sm:text-sm font-bold text-center focus:outline-none focus:ring-2 focus:ring-primary"
                 />
-                <button
-                  type="button"
-                  onClick={handleCopy}
-                  className="w-full inline-flex items-center justify-center gap-2 py-3.5 rounded-2xl pinkcoop-btn-lime font-title text-[15px] font-bold transition"
-                >
-                  {copied ? (
-                    <>
-                      <Check className="w-5 h-5" aria-hidden="true" />
-                      Copied!
-                    </>
-                  ) : (
-                    <>
-                      <Copy className="w-5 h-5" aria-hidden="true" />
-                      Copy Link
-                    </>
-                  )}
-                </button>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                  <button
+                    type="button"
+                    onClick={handleCopy}
+                    className="w-full inline-flex items-center justify-center gap-2 py-3.5 rounded-2xl pinkcoop-btn-lime font-title text-[15px] font-bold transition"
+                  >
+                    {copied ? (
+                      <>
+                        <Check className="w-5 h-5" aria-hidden="true" />
+                        Copied!
+                      </>
+                    ) : (
+                      <>
+                        <Copy className="w-5 h-5" aria-hidden="true" />
+                        Copy Link
+                      </>
+                    )}
+                  </button>
+                  <a
+                    href={whatsappShareUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="w-full inline-flex items-center justify-center gap-2 py-3.5 rounded-2xl pinkcoop-btn-berry font-title text-[15px] font-bold transition"
+                  >
+                    <Share2 className="w-5 h-5" aria-hidden="true" />
+                    Share on WhatsApp
+                  </a>
+                </div>
+                {!isAuthenticated && (
+                  <p className="text-[11px] font-bold text-on-surface-variant">
+                    Log in or create an account to get your personal referral link with your username.
+                  </p>
+                )}
               </div>
             </article>
           </section>

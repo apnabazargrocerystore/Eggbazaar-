@@ -20,14 +20,14 @@ import { ASSETS } from '../data/assets';
 import { AssetImg } from '../components/AssetImg';
 
 export function SignUpScreen() {
-  const { signUp, isUsernameTaken, setAuthStage, replayIntro } = useFarm();
+  const { signUp, isUsernameTaken, setAuthStage, replayIntro, pendingReferralCode } = useFarm();
   const [displayName, setDisplayName] = useState('');
   const [username, setUsername] = useState('');
   const [phone, setPhone] = useState('');
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
-  const [referralCode, setReferralCode] = useState('');
+  const [referralCode, setReferralCode] = useState(pendingReferralCode || '');
   const [acceptedTerms, setAcceptedTerms] = useState(true);
   const [showPassword, setShowPassword] = useState(false);
   const [error, setError] = useState('');
@@ -508,6 +508,14 @@ export function SignUpScreen() {
                     className="w-full h-11 pl-10 pr-4 rounded-2xl bg-surface-container-lowest text-on-surface placeholder:text-on-surface-variant/45 border-2 border-outline font-mono text-xs font-bold focus:outline-none focus:ring-2 focus:ring-primary"
                   />
                 </div>
+                {referralCode.trim() && (
+                  <p className="inline-flex items-center gap-1.5 text-[11px] font-bold text-emerald-700 px-1 pt-0.5">
+                    <CheckCircle2 className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                    <span>
+                      Invited by <span className="font-mono">@{referralCode.trim().replace(/^@/, '').toLowerCase()}</span> — referral reward will be linked on sign up.
+                    </span>
+                  </p>
+                )}
               </div>
 
               <label className="inline-flex items-start gap-2 text-xs font-bold text-on-surface-variant px-1 cursor-pointer select-none">

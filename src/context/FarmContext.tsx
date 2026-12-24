@@ -15,9 +15,12 @@ import {
   INITIAL_FARM_STATE,
   PAYOUT_PROVIDERS,
   PRICING_VERSION,
+  buildReferralInviteUrl,
+  extractReferralCodeFromUrl,
   formatNowTimestamp,
   formatRupees,
   formatTodayLabel,
+  normalizeReferralCode,
 } from '../data/assets';
 import type {
   AccountPreferences,
@@ -52,6 +55,7 @@ const ACCOUNTS_KEY = 'pinkcoop_accounts_v1';
 const SESSION_KEY = 'pinkcoop_session_v1';
 const ONBOARDED_KEY = 'pinkcoop_onboarded_v1';
 const BLOCKED_SIGNUPS_KEY = 'pinkcoop_blocked_signups_v1';
+const PENDING_REF_KEY = 'pinkcoop_pending_ref_v1';
 const SYNC_CHANNEL_NAME = 'eggbazaar-realtime-sync';
 
 export interface BuyHenReceipt {
@@ -146,6 +150,8 @@ interface FarmContextValue {
   replayIntro: () => void;
   login: (identifier: string, password: string) => AuthResult;
   signUp: (payload: SignUpPayload) => AuthResult;
+  pendingReferralCode: string;
+  clearPendingReferralCode: () => void;
   isUsernameTaken: (username: string) => boolean;
   logout: () => void;
   totalActiveHens: number;
@@ -546,6 +552,10 @@ function sanitizeFarmState(parsed: Partial<FarmState>): FarmState {
         : {
             ...INITIAL_FARM_STATE.referrals,
             ...(parsed.referrals ?? {}),
+            inviteUrl:
+              parsed.referrals?.inviteUrl && !parsed.referrals.inviteUrl.includes('eggbazaar.app')
+                ? parsed.referrals.inviteUrl
+                : buildReferralInviteUrl(parsed.profile?.username),
           },
       depositAccounts: Array.isArray(parsed.depositAccounts) && parsed.depositAccounts.length > 0
         ? parsed.depositAccounts
@@ -640,6 +650,23 @@ function loadOnboarded(): boolean {
     return localStorage.getItem(ONBOARDED_KEY) === 'true';
   } catch {
     return false;
+  }
+}
+
+function loadPendingReferralCode(): string {
+  const fromUrl = extractReferralCodeFromUrl();
+  if (fromUrl) {
+    try {
+      localStorage.setItem(PENDING_REF_KEY, fromUrl);
+    } catch {
+      // Ignore storage failures
+    }
+    return fromUrl;
+  }
+  try {
+    return normalizeReferralCode(localStorage.getItem(PENDING_REF_KEY));
+  } catch {
+    return '';
   }
 }
 
@@ -745,6 +772,18 @@ export function FarmProvider({ children }: { children: React.ReactNode }) {
   // Always launch with the branded Splash screen so the user sees it immediately
   const [authStage, setAuthStage] = useState<AuthStage>('splash');
   const [replayPending, setReplayPending] = useState(false);
+  const [pendingReferralCode, setPendingReferralCode] = useState<string>(() =>
+    loadPendingReferralCode()
+  );
+  const [openedFromReferralRef] = useState<boolean>(() => Boolean(extractReferralCodeFromUrl()));
+  const clearPendingReferralCode = useCallback(() => {
+    setPendingReferralCode('');
+    try {
+      localStorage.removeItem(PENDING_REF_KEY);
+    } catch {
+      // Ignore
+    }
+  }, []);
   const [authPrompt, setAuthPrompt] = useState<{ open: boolean; actionLabel: string } | null>(null);
   const [adminRedirectPending, setAdminRedirectPending] = useState(false);
   const clearAdminRedirect = useCallback(() => setAdminRedirectPending(false), []);
@@ -1036,7 +1075,11 @@ export function FarmProvider({ children }: { children: React.ReactNode }) {
     );
     if (!active) return;
     setState((prev) => {
-      if (prev.profile.username.trim().toLowerCase() === active.username.toLowerCase()) {
+      const nextInviteUrl = buildReferralInviteUrl(active.username);
+      if (
+        prev.profile.username.trim().toLowerCase() === active.username.toLowerCase() &&
+        prev.referrals.inviteUrl === nextInviteUrl
+      ) {
         return prev;
       }
       return {
@@ -1052,7 +1095,7 @@ export function FarmProvider({ children }: { children: React.ReactNode }) {
         },
         referrals: {
           ...prev.referrals,
-          inviteUrl: `https://eggbazaar.app/ref/${active.username}`,
+          inviteUrl: nextInviteUrl,
         },
       };
     });
@@ -1110,11 +1153,14 @@ export function FarmProvider({ children }: { children: React.ReactNode }) {
     if (replayPending) {
       setReplayPending(false);
       setAuthStage('onboarding');
+    } else if (!sessionUsername && openedFromReferralRef && pendingReferralCode) {
+      // Open Sign Up directly with the referrer's username pre-filled
+      setAuthStage('signup');
     } else {
       // Show the full application professionally even before login (guest preview mode)
       setAuthStage('app');
     }
-  }, [replayPending]);
+  }, [openedFromReferralRef, pendingReferralCode, replayPending, sessionUsername]);
 
   const completeOnboarding = useCallback((nextStage: 'login' | 'signup' = 'signup') => {
     setHasCompletedOnboarding(true);
@@ -1227,7 +1273,7 @@ export function FarmProvider({ children }: { children: React.ReactNode }) {
         },
         referrals: {
           ...prev.referrals,
-          inviteUrl: `https://eggbazaar.app/ref/${found.username}`,
+          inviteUrl: buildReferralInviteUrl(found.username),
         },
       }));
       setSessionUsername(found.username);
@@ -1254,7 +1300,11 @@ export function FarmProvider({ children }: { children: React.ReactNode }) {
       const email = payload.email.trim().toLowerCase();
       const phoneDigits = normalizePhoneDigits(payload.phone);
       const password = payload.password;
-      const referredBy = payload.referralCode?.trim().toLowerCase() || 'eggbazaar_official';
+      const normalizedInputRef = normalizeReferralCode(payload.referralCode || pendingReferralCode);
+      const referredBy =
+        normalizedInputRef && normalizedInputRef !== username
+          ? normalizedInputRef
+          : 'eggbazaar_official';
 
       const blocked = loadBlockedSignups();
       const blockAttempt = (badEmail?: string, badPhone?: string) => {
@@ -1419,7 +1469,7 @@ export function FarmProvider({ children }: { children: React.ReactNode }) {
           timestamp: signupTs,
         };
         const updatedDirectory = prev.adminUsers.map((u) =>
-          u.username.toLowerCase() === cleanRef
+          cleanRef !== username && u.username.toLowerCase() === cleanRef
             ? { ...u, referralJoinsL1: (u.referralJoinsL1 ?? 0) + 1 }
             : u
         );
@@ -1451,7 +1501,7 @@ export function FarmProvider({ children }: { children: React.ReactNode }) {
             claimedEggsCount: 0,
             farmiHenClaimed: false,
             desiHenClaimed: false,
-            inviteUrl: `https://eggbazaar.app/ref/${username}`,
+            inviteUrl: buildReferralInviteUrl(username),
           },
           adminUsers: alreadyInDirectory
             ? updatedDirectory
@@ -1473,11 +1523,19 @@ export function FarmProvider({ children }: { children: React.ReactNode }) {
       setSessionUsername(username);
       setHasCompletedOnboarding(true);
       setAuthPrompt(null);
+      clearPendingReferralCode();
+      try {
+        if (typeof window !== 'undefined' && (window.location.search || window.location.pathname.startsWith('/ref/'))) {
+          window.history.replaceState({}, '', '/');
+        }
+      } catch {
+        // Ignore history restriction
+      }
       setAuthStage('app');
       showToast(`Account created! Welcome to EggBazaar, ${displayName}!`, 'success');
       return { ok: true, message: 'Account created.' };
     },
-    [accounts, showToast, state.adminUsers]
+    [accounts, clearPendingReferralCode, pendingReferralCode, showToast, state.adminUsers]
   );
 
   const logout = useCallback(() => {
@@ -2036,7 +2094,11 @@ export function FarmProvider({ children }: { children: React.ReactNode }) {
       const refsForFarmi = state.adminSettings.refsForFarmiHen ?? 30;
       const refsForDesi = state.adminSettings.refsForDesiHen ?? 50;
 
-      const totalRefs = state.referrals.totalReferrals;
+      const meLower = sessionUsername.trim().toLowerCase();
+      const realRefCount = state.adminUsers.filter(
+        (u) => normalizeReferralCode(u.referredBy) === meLower
+      ).length;
+      const totalRefs = Math.max(state.referrals.totalReferrals, realRefCount);
       const alreadyClaimedEggs = state.referrals.claimedEggsCount ?? 0;
       const eligibleEggs = totalRefs * eggsPerRef;
       const claimableEggs = Math.max(0, eligibleEggs - alreadyClaimedEggs);
@@ -2076,7 +2138,11 @@ export function FarmProvider({ children }: { children: React.ReactNode }) {
         const liveEggsPerRef = prev.adminSettings.eggsPerReferral ?? 1;
         const liveRefsForFarmi = prev.adminSettings.refsForFarmiHen ?? 30;
         const liveRefsForDesi = prev.adminSettings.refsForDesiHen ?? 50;
-        const liveTotalRefs = prev.referrals.totalReferrals;
+        const liveMeLower = sessionUsername.trim().toLowerCase();
+        const liveRefCount = prev.adminUsers.filter(
+          (u) => normalizeReferralCode(u.referredBy) === liveMeLower
+        ).length;
+        const liveTotalRefs = Math.max(prev.referrals.totalReferrals, liveRefCount);
         const liveClaimedEggs = prev.referrals.claimedEggsCount ?? 0;
 
         const safeEggs =
@@ -2215,6 +2281,7 @@ export function FarmProvider({ children }: { children: React.ReactNode }) {
       state.adminSettings.eggsPerReferral,
       state.adminSettings.refsForDesiHen,
       state.adminSettings.refsForFarmiHen,
+      state.adminUsers,
       state.referrals.claimedEggsCount,
       state.referrals.desiHenClaimed,
       state.referrals.farmiHenClaimed,
@@ -4472,6 +4539,8 @@ export function FarmProvider({ children }: { children: React.ReactNode }) {
       replayIntro,
       login,
       signUp,
+      pendingReferralCode,
+      clearPendingReferralCode,
       isUsernameTaken,
       logout,
       ...metrics,
@@ -4555,6 +4624,8 @@ export function FarmProvider({ children }: { children: React.ReactNode }) {
       replayIntro,
       login,
       signUp,
+      pendingReferralCode,
+      clearPendingReferralCode,
       isUsernameTaken,
       logout,
       metrics,

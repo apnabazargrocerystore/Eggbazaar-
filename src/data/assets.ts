@@ -95,6 +95,64 @@ export const PRICING_VERSION = 2;
 export const HEN_PLAN_DURATION_DAYS = 300;
 export const REFERRAL_BONUS_EGGS = 2;
 
+export const PUBLIC_APP_URL = 'https://eggbazaar.netlify.app';
+
+export function getPublicAppBaseUrl(): string {
+  if (typeof window !== 'undefined' && window.location?.origin) {
+    const origin = window.location.origin.replace(/\/+$/, '');
+    if (
+      /^https?:\/\//i.test(origin) &&
+      !origin.includes('localhost') &&
+      !origin.includes('127.0.0.1') &&
+      !origin.includes('0.0.0.0')
+    ) {
+      return origin;
+    }
+  }
+  return PUBLIC_APP_URL;
+}
+
+export function normalizeReferralCode(raw?: string | null): string {
+  if (!raw) return '';
+  return raw
+    .trim()
+    .replace(/^@/, '')
+    .toLowerCase()
+    .replace(/[^a-z0-9_]/g, '')
+    .slice(0, 32);
+}
+
+export function buildReferralInviteUrl(username?: string | null): string {
+  const base = getPublicAppBaseUrl();
+  const clean = normalizeReferralCode(username);
+  if (!clean) return base;
+  return `${base}/?ref=${encodeURIComponent(clean)}`;
+}
+
+export function extractReferralCodeFromUrl(): string {
+  if (typeof window === 'undefined') return '';
+  try {
+    const params = new URLSearchParams(window.location.search);
+    const paramRef =
+      params.get('ref') ||
+      params.get('invite') ||
+      params.get('code') ||
+      params.get('r') ||
+      '';
+    if (paramRef) return normalizeReferralCode(paramRef);
+
+    const pathMatch = window.location.pathname.match(/^\/ref\/([a-z0-9_@-]+)/i);
+    if (pathMatch?.[1]) return normalizeReferralCode(pathMatch[1]);
+
+    const hash = window.location.hash || '';
+    const hashRefMatch = hash.match(/[?&](?:ref|invite|code|r)=([a-z0-9_@-]+)/i);
+    if (hashRefMatch?.[1]) return normalizeReferralCode(hashRefMatch[1]);
+  } catch {
+    return '';
+  }
+  return '';
+}
+
 export const OFFICIAL_CONTACT_LINKS = {
   telegram: {
     label: 'Telegram',
@@ -152,7 +210,7 @@ export const INITIAL_FARM_STATE: FarmState = {
     claimedEggsCount: 0,
     farmiHenClaimed: false,
     desiHenClaimed: false,
-    inviteUrl: 'https://eggbazaar.app',
+    inviteUrl: PUBLIC_APP_URL,
   },
   transactions: [],
   notifications: [],
