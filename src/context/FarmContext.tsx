@@ -454,6 +454,12 @@ function mergeAdminUsers(
       } else {
         const base = preferIncoming ? prev : u;
         const top = preferIncoming ? u : prev;
+        const topDep = top.totalDeposits ?? 0;
+        const baseDep = base.totalDeposits ?? 0;
+        const topTs = top.walletUpdatedAt ?? 0;
+        const baseTs = base.walletUpdatedAt ?? 0;
+        const pickBaseWallet =
+          baseTs > topTs || (baseTs === topTs && baseDep > topDep);
         map.set(key, {
           ...base,
           ...top,
@@ -465,6 +471,10 @@ function mergeAdminUsers(
           joinedDate: top.joinedDate || base.joinedDate,
           referredBy: pickPreferredReferrer(top.referredBy, base.referredBy),
           referralJoinsL1: Math.max(top.referralJoinsL1 ?? 0, base.referralJoinsL1 ?? 0),
+          walletBalance: pickBaseWallet ? base.walletBalance ?? 0 : top.walletBalance ?? 0,
+          totalWithdrawn: pickBaseWallet ? base.totalWithdrawn ?? 0 : top.totalWithdrawn ?? 0,
+          totalDeposits: Math.max(topDep, baseDep),
+          walletUpdatedAt: Math.max(topTs, baseTs) || undefined,
           notes: top.notes ?? base.notes,
         });
       }
@@ -618,6 +628,102 @@ function resolveDepositOwner(
     phone: req.senderNumber?.trim() || fallbackProfile.phone || '',
     matchedAdminUser: null,
   };
+}
+
+function isOwnerUsername(username?: string | null): boolean {
+  if (!username) return false;
+  return username.trim().toLowerCase() === OWNER_ADMIN_ACCOUNT.username.toLowerCase();
+}
+
+function getActiveWalletBalance(st: FarmState, activeUsername?: string | null): number {
+  if (!activeUsername || isOwnerUsername(activeUsername)) return st.walletBalance;
+  const key = activeUsername.trim().toLowerCase();
+  const userRow = st.adminUsers.find((u) => u.username.trim().toLowerCase() === key);
+  return userRow ? userRow.walletBalance ?? 0 : 0;
+}
+
+function updateActiveWalletBalance(
+  prev: FarmState,
+  activeUsername: string | null | undefined,
+  nextBalance: number,
+  extraWithdrawn = 0
+): Pick<FarmState, 'walletBalance' | 'adminUsers' | 'totalWithdrawn'> {
+  const safeBal = Math.max(0, nextBalance);
+  if (!activeUsername || isOwnerUsername(activeUsername)) {
+    return {
+      walletBalance: safeBal,
+      adminUsers: prev.adminUsers,
+      totalWithdrawn: prev.totalWithdrawn + extraWithdrawn,
+    };
+  }
+  const key = activeUsername.trim().toLowerCase();
+  const now = Date.now();
+  const exists = prev.adminUsers.some((u) => u.username.trim().toLowerCase() === key);
+  if (!exists) {
+    return {
+      walletBalance: safeBal,
+      adminUsers: prev.adminUsers,
+      totalWithdrawn: prev.totalWithdrawn + extraWithdrawn,
+    };
+  }
+  return {
+    walletBalance: prev.walletBalance,
+    totalWithdrawn: prev.totalWithdrawn,
+    adminUsers: prev.adminUsers.map((u) =>
+      u.username.trim().toLowerCase() === key
+        ? {
+            ...u,
+            walletBalance: safeBal,
+            totalWithdrawn: (u.totalWithdrawn ?? 0) + extraWithdrawn,
+            walletUpdatedAt: now,
+          }
+        : u
+    ),
+  };
+}
+
+function reconcileApprovedDepositsIntoUsers(
+  adminUsers: AdminDirectoryUser[],
+  depositRequests: DepositRequest[],
+  fallbackProfile: { username: string; displayName: string; phone?: string }
+): { users: AdminDirectoryUser[]; changed: boolean; healed: Array<{ username: string; added: number }> } {
+  if (!Array.isArray(adminUsers) || adminUsers.length === 0) {
+    return { users: adminUsers, changed: false, healed: [] };
+  }
+  const approvedByUser = new Map<string, number>();
+  for (const dep of depositRequests ?? []) {
+    if (!dep || dep.status !== 'Approved' || !(dep.amount > 0)) continue;
+    if (LEGACY_DUMMY_DEPOSIT_IDS.has(dep.id)) continue;
+    const owner = resolveDepositOwner(dep, adminUsers, fallbackProfile);
+    if (!owner.matchedAdminUser) continue;
+    const key = owner.matchedAdminUser.username.trim().toLowerCase();
+    if (isOwnerUsername(key)) continue;
+    approvedByUser.set(key, (approvedByUser.get(key) ?? 0) + dep.amount);
+  }
+  if (approvedByUser.size === 0) {
+    return { users: adminUsers, changed: false, healed: [] };
+  }
+  let changed = false;
+  const healed: Array<{ username: string; added: number }> = [];
+  const now = Date.now();
+  const nextUsers = adminUsers.map((u) => {
+    const key = u.username.trim().toLowerCase();
+    const approvedSum = approvedByUser.get(key) ?? 0;
+    const recordedDeposits = u.totalDeposits ?? 0;
+    const missing = approvedSum - recordedDeposits;
+    if (missing > 0) {
+      changed = true;
+      healed.push({ username: u.username, added: missing });
+      return {
+        ...u,
+        walletBalance: (u.walletBalance ?? 0) + missing,
+        totalDeposits: approvedSum,
+        walletUpdatedAt: now,
+      };
+    }
+    return u;
+  });
+  return { users: nextUsers, changed, healed };
 }
 
 function mergeDepositLists(
@@ -1498,7 +1604,17 @@ export function FarmProvider({ children }: { children: React.ReactNode }) {
             (adminTarget?.username ??
               resolveDepositOwner(target, allKnownUsers, cleanRemote.profile).username) ||
             cleanRemote.profile.username;
-          return null;
+          // Heal user balance if an earlier race marked Approved without crediting wallet
+          const healed = reconcileApprovedDepositsIntoUsers(
+            allKnownUsers,
+            cleanRemote.depositRequests,
+            cleanRemote.profile
+          );
+          if (!healed.changed) return null;
+          return stripUndefinedDeep({
+            ...cleanRemote,
+            adminUsers: healed.users,
+          });
         }
 
         const owner = depTarget
@@ -1548,6 +1664,7 @@ export function FarmProvider({ children }: { children: React.ReactNode }) {
             )
           : cleanRemote.adminDeposits;
 
+        const nowMs = Date.now();
         const nextAdminUsers =
           status === 'Approved'
             ? allKnownUsers.map((u) =>
@@ -1556,6 +1673,7 @@ export function FarmProvider({ children }: { children: React.ReactNode }) {
                       ...u,
                       walletBalance: (u.walletBalance ?? 0) + target.amount,
                       totalDeposits: (u.totalDeposits ?? 0) + target.amount,
+                      walletUpdatedAt: nowMs,
                     }
                   : u
               )
@@ -1774,7 +1892,7 @@ export function FarmProvider({ children }: { children: React.ReactNode }) {
           isExternalStateSyncRef.current = true;
           isCloudStateIncomingRef.current = true;
           setState((prev) => {
-            const finalUsers = mergeAdminUsers(
+            const mergedFinalUsers = mergeAdminUsers(
               cleanNext.adminUsers,
               [...pendingLocalUsersRef.current, ...prev.adminUsers],
               mergedAccs
@@ -1784,6 +1902,12 @@ export function FarmProvider({ children }: { children: React.ReactNode }) {
               pendingLocalDepositsRef.current,
               pendingDepositDecisionsRef.current
             );
+            const reconciled = reconcileApprovedDepositsIntoUsers(
+              mergedFinalUsers,
+              finalDeposits,
+              cleanNext.profile
+            );
+            const finalUsers = reconciled.users;
             const finalAdminDeposits = mergeAdminDepositLists(
               cleanNext.adminDeposits,
               prev.adminDeposits,
@@ -1894,10 +2018,17 @@ export function FarmProvider({ children }: { children: React.ReactNode }) {
           pendingLocalDepositsRef.current.length > 0 ||
           pendingDepositDecisionsRef.current.size > 0;
 
+        const hasMissingApprovedCredit = reconcileApprovedDepositsIntoUsers(
+          cleanNext.adminUsers,
+          cleanNext.depositRequests,
+          cleanNext.profile
+        ).changed;
+
         if (
           !hadDummyData &&
           pendingLocalUsersRef.current.length === 0 &&
           !hasPendingDepositWork &&
+          !hasMissingApprovedCredit &&
           fp === lastCloudStateFingerprintRef.current
         ) {
           return;
@@ -1910,8 +2041,13 @@ export function FarmProvider({ children }: { children: React.ReactNode }) {
           !newestAlert!.read;
         latestAlertIdRef.current = newestAlert?.id ?? null;
 
-        if (!hadDummyData && pendingLocalUsersRef.current.length === 0 && !hasPendingDepositWork) {
-          // Only suppress echoing back when Firestore was already clean and no pending signup/deposit needs merging
+        if (
+          !hadDummyData &&
+          pendingLocalUsersRef.current.length === 0 &&
+          !hasPendingDepositWork &&
+          !hasMissingApprovedCredit
+        ) {
+          // Only suppress echoing back when Firestore was already clean and no pending signup/deposit/heal needs merging
           lastCloudStateFingerprintRef.current = fp;
           isCloudStateIncomingRef.current = true;
           isExternalStateSyncRef.current = true;
@@ -1921,7 +2057,7 @@ export function FarmProvider({ children }: { children: React.ReactNode }) {
             pendingLocalAccountsRef.current,
             accountsRef.current
           );
-          const mergedUsers = mergeAdminUsers(
+          const mergedRawUsers = mergeAdminUsers(
             cleanNext.adminUsers,
             [...pendingLocalUsersRef.current, ...prev.adminUsers],
             allKnownAccounts
@@ -1931,6 +2067,11 @@ export function FarmProvider({ children }: { children: React.ReactNode }) {
             pendingLocalDepositsRef.current,
             pendingDepositDecisionsRef.current
           );
+          const mergedUsers = reconcileApprovedDepositsIntoUsers(
+            mergedRawUsers,
+            mergedDeposits,
+            cleanNext.profile
+          ).users;
           const mergedAdminDeposits = mergeAdminDepositLists(
             cleanNext.adminDeposits,
             prev.adminDeposits,
@@ -2190,21 +2331,42 @@ export function FarmProvider({ children }: { children: React.ReactNode }) {
               ...(cleanedLocal.adminLiveAlerts ?? []),
               ...remoteAlerts.filter((a) => !alertIds.has(a.id)),
             ].slice(0, 50);
+            const emptyDecisions = new Map<
+              string,
+              { status: 'Approved' | 'Rejected'; reviewedAt: string; rejectReason?: string; username?: string }
+            >();
+            // Only atomic persistDepositDecisionToCloud may flip Pending -> Approved/Rejected in Firestore
             const mergedDeposits = mergeDepositLists(
-              cleanedLocal.depositRequests ?? [],
-              [...pendingLocalDepositsRef.current, ...(remotePayload?.depositRequests ?? [])],
-              pendingDepositDecisionsRef.current
+              remotePayload?.depositRequests ?? [],
+              [...pendingLocalDepositsRef.current, ...(cleanedLocal.depositRequests ?? [])].filter(
+                (d) => !pendingDepositDecisionsRef.current.has(d.id)
+              ),
+              emptyDecisions
             );
             const mergedAdminDeposits = mergeAdminDepositLists(
-              cleanedLocal.adminDeposits ?? [],
               remotePayload?.adminDeposits ?? [],
-              pendingDepositDecisionsRef.current
+              (cleanedLocal.adminDeposits ?? []).filter(
+                (d) => !pendingDepositDecisionsRef.current.has(d.id)
+              ),
+              emptyDecisions
             );
+            const healedUsers = reconcileApprovedDepositsIntoUsers(
+              mergedUsers,
+              mergedDeposits,
+              remotePayload?.profile ?? cleanedLocal.profile
+            ).users;
+            const keepRootWallet =
+              sessionUsernameRef.current &&
+              !isOwnerUsername(sessionUsernameRef.current) &&
+              remotePayload
+                ? remotePayload.walletBalance
+                : cleanedLocal.walletBalance;
             const finalPayload = stripUndefinedDeep({
               ...cleanedLocal,
+              walletBalance: keepRootWallet,
               depositRequests: mergedDeposits,
               adminDeposits: mergedAdminDeposits,
-              adminUsers: mergedUsers,
+              adminUsers: healedUsers,
               adminLiveAlerts: mergedAlerts,
             });
             lastCloudStateFingerprintRef.current = JSON.stringify(finalPayload);
@@ -2224,21 +2386,41 @@ export function FarmProvider({ children }: { children: React.ReactNode }) {
                   accountsRef.current
                 )
               : cleanedLocal.adminUsers ?? [];
+            const emptyDecisions = new Map<
+              string,
+              { status: 'Approved' | 'Rejected'; reviewedAt: string; rejectReason?: string; username?: string }
+            >();
             const mergedDeposits = mergeDepositLists(
-              cleanedLocal.depositRequests ?? [],
-              [...pendingLocalDepositsRef.current, ...(remotePayload?.depositRequests ?? [])],
-              pendingDepositDecisionsRef.current
+              remotePayload?.depositRequests ?? [],
+              [...pendingLocalDepositsRef.current, ...(cleanedLocal.depositRequests ?? [])].filter(
+                (d) => !pendingDepositDecisionsRef.current.has(d.id)
+              ),
+              emptyDecisions
             );
             const mergedAdminDeposits = mergeAdminDepositLists(
-              cleanedLocal.adminDeposits ?? [],
               remotePayload?.adminDeposits ?? [],
-              pendingDepositDecisionsRef.current
+              (cleanedLocal.adminDeposits ?? []).filter(
+                (d) => !pendingDepositDecisionsRef.current.has(d.id)
+              ),
+              emptyDecisions
             );
+            const healedUsers = reconcileApprovedDepositsIntoUsers(
+              mergedUsers,
+              mergedDeposits,
+              remotePayload?.profile ?? cleanedLocal.profile
+            ).users;
+            const keepRootWallet =
+              sessionUsernameRef.current &&
+              !isOwnerUsername(sessionUsernameRef.current) &&
+              remotePayload
+                ? remotePayload.walletBalance
+                : cleanedLocal.walletBalance;
             const finalPayload = stripUndefinedDeep({
               ...cleanedLocal,
+              walletBalance: keepRootWallet,
               depositRequests: mergedDeposits,
               adminDeposits: mergedAdminDeposits,
-              adminUsers: mergedUsers,
+              adminUsers: healedUsers,
             });
             lastCloudStateFingerprintRef.current = JSON.stringify(finalPayload);
             await setDoc(stateDocRef, { payload: finalPayload, updatedAt: Date.now() }, { merge: true });
@@ -3130,18 +3312,33 @@ export function FarmProvider({ children }: { children: React.ReactNode }) {
         return { ok: false, message: msg };
       }
 
-      const approvedDeposits = state.depositRequests
-        .filter((d) => d.status === 'Approved')
-        .reduce((sum, d) => sum + d.amount, 0);
+      const activeKey = sessionUsername.trim().toLowerCase();
+      const activeUserRow = !isOwnerUsername(activeKey)
+        ? state.adminUsers.find((u) => u.username.trim().toLowerCase() === activeKey)
+        : undefined;
+      const approvedDeposits = Math.max(
+        activeUserRow?.totalDeposits ?? 0,
+        state.depositRequests
+          .filter((d) => {
+            if (d.status !== 'Approved') return false;
+            if (isOwnerUsername(activeKey)) return true;
+            return (
+              resolveDepositOwner(d, state.adminUsers, state.profile).username.trim().toLowerCase() ===
+              activeKey
+            );
+          })
+          .reduce((sum, d) => sum + d.amount, 0)
+      );
       if (approvedDeposits <= 0) {
         const msg = 'Deposit required first! Please deposit funds and wait for approval before buying hens.';
         showToast(msg, 'error');
         return { ok: false, message: msg };
       }
 
-      // Always require sufficient EggBazaar Wallet balance before buying hens
-      if (totalCost > state.walletBalance) {
-        const shortfall = totalCost - state.walletBalance;
+      // Always require sufficient EggBazaar Wallet balance for the active user before buying hens
+      const activeBalance = getActiveWalletBalance(state, sessionUsername);
+      if (totalCost > activeBalance) {
+        const shortfall = totalCost - activeBalance;
         const msg = `Insufficient wallet balance. Please deposit at least ${formatRupees(shortfall)} first.`;
         showToast(msg, 'error');
         return { ok: false, message: msg };
@@ -3158,7 +3355,7 @@ export function FarmProvider({ children }: { children: React.ReactNode }) {
       const currentActiveHens = state.plans
         .filter((p) => p.status === 'Active')
         .reduce((sum, p) => sum + p.quantity, 0);
-      const remainingWalletBalance = state.walletBalance - totalCost;
+      const remainingWalletBalance = activeBalance - totalCost;
 
       const receipt: BuyHenReceipt = {
         refId: `EB-${isDesi ? 'DESI' : 'FRMI'}-${String(now).slice(-6)}`,
@@ -3217,9 +3414,14 @@ export function FarmProvider({ children }: { children: React.ReactNode }) {
         };
 
         const hadActive = prev.plans.some((p) => p.status === 'Active' && p.quantity > 0);
+        const walletPatch = updateActiveWalletBalance(
+          prev,
+          sessionUsername,
+          getActiveWalletBalance(prev, sessionUsername) - totalCost
+        );
         return {
           ...prev,
-          walletBalance: Math.max(0, prev.walletBalance - totalCost),
+          ...walletPatch,
           coopSecondsRemaining: hadActive ? prev.coopSecondsRemaining : 86400,
           plans: [newPlan, ...prev.plans],
           transactions: [tx, ...prev.transactions],
@@ -3235,13 +3437,7 @@ export function FarmProvider({ children }: { children: React.ReactNode }) {
       openAuthPrompt,
       sessionUsername,
       showToast,
-      state.depositRequests,
-      state.desiEggRate,
-      state.desiHenUnitPrice,
-      state.eggRate,
-      state.henUnitPrice,
-      state.plans,
-      state.walletBalance,
+      state,
     ]
   );
 
@@ -3264,17 +3460,32 @@ export function FarmProvider({ children }: { children: React.ReactNode }) {
         return { ok: false, message: msg };
       }
 
-      const approvedDeposits = state.depositRequests
-        .filter((d) => d.status === 'Approved')
-        .reduce((sum, d) => sum + d.amount, 0);
+      const activeKey = sessionUsername.trim().toLowerCase();
+      const activeUserRow = !isOwnerUsername(activeKey)
+        ? state.adminUsers.find((u) => u.username.trim().toLowerCase() === activeKey)
+        : undefined;
+      const approvedDeposits = Math.max(
+        activeUserRow?.totalDeposits ?? 0,
+        state.depositRequests
+          .filter((d) => {
+            if (d.status !== 'Approved') return false;
+            if (isOwnerUsername(activeKey)) return true;
+            return (
+              resolveDepositOwner(d, state.adminUsers, state.profile).username.trim().toLowerCase() ===
+              activeKey
+            );
+          })
+          .reduce((sum, d) => sum + d.amount, 0)
+      );
       if (approvedDeposits <= 0) {
         const msg = 'Deposit required first! Please deposit funds and wait for approval before buying hens.';
         showToast(msg, 'error');
         return { ok: false, message: msg };
       }
 
-      if (totalCost > state.walletBalance) {
-        const msg = `Insufficient wallet balance. Need ${formatRupees(totalCost)}, available ${formatRupees(state.walletBalance)}.`;
+      const activeBalance = getActiveWalletBalance(state, sessionUsername);
+      if (totalCost > activeBalance) {
+        const msg = `Insufficient wallet balance. Need ${formatRupees(totalCost)}, available ${formatRupees(activeBalance)}.`;
         showToast(msg, 'error');
         return { ok: false, message: msg };
       }
@@ -3348,9 +3559,14 @@ export function FarmProvider({ children }: { children: React.ReactNode }) {
         };
 
         const hadActive = prev.plans.some((p) => p.status === 'Active' && p.quantity > 0);
+        const walletPatch = updateActiveWalletBalance(
+          prev,
+          sessionUsername,
+          getActiveWalletBalance(prev, sessionUsername) - totalCost
+        );
         return {
           ...prev,
-          walletBalance: Math.max(0, prev.walletBalance - totalCost),
+          ...walletPatch,
           coopSecondsRemaining: hadActive ? prev.coopSecondsRemaining : 86400,
           plans: [...newPlans, ...prev.plans],
           transactions: [tx, ...prev.transactions],
@@ -3362,15 +3578,7 @@ export function FarmProvider({ children }: { children: React.ReactNode }) {
       showToast(msg, 'success');
       return { ok: true, message: msg };
     },
-    [
-      openAuthPrompt,
-      sessionUsername,
-      showToast,
-      state.depositRequests,
-      state.desiHenUnitPrice,
-      state.henUnitPrice,
-      state.walletBalance,
-    ]
+    [openAuthPrompt, sessionUsername, showToast, state]
   );
 
   const addPayoutAccount = useCallback(
@@ -3474,7 +3682,8 @@ export function FarmProvider({ children }: { children: React.ReactNode }) {
         : `${selectedAccount.providerLabel} · ${selectedAccount.accountNumber}`;
 
       const remainingTotalEggs = Math.max(0, totalEggsBefore - cleanQty);
-      const newWalletBalance = isWallet ? state.walletBalance + payout : state.walletBalance;
+      const currentBal = getActiveWalletBalance(state, sessionUsername);
+      const newWalletBalance = isWallet ? currentBal + payout : currentBal;
       const reqId = `wd-egg-${now}`;
 
       const receipt: SellEggsReceipt = {
@@ -3571,9 +3780,16 @@ export function FarmProvider({ children }: { children: React.ReactNode }) {
               ...(prev.adminLiveAlerts ?? []),
             ].slice(0, 50);
 
+        const walletPatch = isWallet
+          ? updateActiveWalletBalance(
+              prev,
+              sessionUsername,
+              getActiveWalletBalance(prev, sessionUsername) + payout
+            )
+          : { walletBalance: prev.walletBalance, adminUsers: prev.adminUsers, totalWithdrawn: prev.totalWithdrawn };
         return {
           ...prev,
-          walletBalance: isWallet ? prev.walletBalance + payout : prev.walletBalance,
+          ...walletPatch,
           eggsSold: prev.eggsSold + cleanQty,
           plans: updatedPlans,
           withdrawalRequests: nextWithdrawalRequests,
@@ -3589,16 +3805,7 @@ export function FarmProvider({ children }: { children: React.ReactNode }) {
       showToast(msg, 'success');
       return { ok: true, message: msg, payout, receipt };
     },
-    [
-      openAuthPrompt,
-      sessionUsername,
-      showToast,
-      state.desiEggRate,
-      state.eggRate,
-      state.payoutAccounts,
-      state.plans,
-      state.walletBalance,
-    ]
+    [openAuthPrompt, sessionUsername, showToast, state]
   );
 
   const collectPendingEggs = useCallback(() => {
@@ -4016,6 +4223,7 @@ export function FarmProvider({ children }: { children: React.ReactNode }) {
                   ...u,
                   walletBalance: (u.walletBalance ?? 0) + current.amount,
                   totalDeposits: (u.totalDeposits ?? 0) + current.amount,
+                  walletUpdatedAt: Date.now(),
                 }
               : u
           ),
@@ -4154,7 +4362,7 @@ export function FarmProvider({ children }: { children: React.ReactNode }) {
       if (maxWd > 0 && cleanAmt > maxWd) {
         return { ok: false, message: `Maximum withdrawal amount is ${formatRupees(maxWd)}.` };
       }
-      if (cleanAmt > state.walletBalance) {
+      if (cleanAmt > getActiveWalletBalance(state, sessionUsername)) {
         return { ok: false, message: 'Amount exceeds your available EggBazaar Wallet balance.' };
       }
       if (accountTitle.length < 2) {
@@ -4227,9 +4435,14 @@ export function FarmProvider({ children }: { children: React.ReactNode }) {
           timestamp: ts,
         };
 
+        const walletPatch = updateActiveWalletBalance(
+          prev,
+          sessionUsername,
+          getActiveWalletBalance(prev, sessionUsername) - cleanAmt
+        );
         return {
           ...prev,
-          walletBalance: prev.walletBalance - cleanAmt,
+          ...walletPatch,
           payoutAccounts: nextAccounts,
           withdrawalRequests: [newReq, ...prev.withdrawalRequests],
           adminLiveAlerts: [wdAlert, ...(prev.adminLiveAlerts ?? [])].slice(0, 50),
@@ -4264,16 +4477,7 @@ export function FarmProvider({ children }: { children: React.ReactNode }) {
       showToast(msg, 'info');
       return { ok: true, message: msg };
     },
-    [
-      openAuthPrompt,
-      sessionUsername,
-      showToast,
-      state.adminSettings.maxWithdraw,
-      state.adminSettings.minWithdraw,
-      state.adminSettings.withdrawFeePercent,
-      state.adminSettings.withdrawalsEnabled,
-      state.walletBalance,
-    ]
+    [openAuthPrompt, sessionUsername, showToast, state]
   );
 
   const approveWithdrawalRequest = useCallback(
@@ -4705,7 +4909,11 @@ export function FarmProvider({ children }: { children: React.ReactNode }) {
           ...prev,
           adminUsers: prev.adminUsers.map((u) =>
             u.id === input.targetId
-              ? { ...u, walletBalance: Math.max(0, u.walletBalance + cleanDelta) }
+              ? {
+                  ...u,
+                  walletBalance: Math.max(0, u.walletBalance + cleanDelta),
+                  walletUpdatedAt: Date.now(),
+                }
               : u
           ),
         }));
@@ -5256,6 +5464,7 @@ export function FarmProvider({ children }: { children: React.ReactNode }) {
                     ...u,
                     walletBalance: (u.walletBalance ?? 0) + target.amount,
                     totalDeposits: (u.totalDeposits ?? 0) + target.amount,
+                    walletUpdatedAt: Date.now(),
                   }
                 : u
             ),
@@ -6159,10 +6368,24 @@ export function FarmProvider({ children }: { children: React.ReactNode }) {
     const totalEggsCollected = state.plans.reduce((sum, p) => sum + p.collectedEggs, 0);
     const totalHenInvestment = state.plans.reduce((sum, p) => sum + p.quantity * p.unitPrice, 0);
     const totalProfitEggs = totalEggsCollected + state.referrals.referralRewardsEggs;
-    const totalApprovedDeposits = state.depositRequests
-      .filter((d) => d.status === 'Approved')
-      .reduce((sum, d) => sum + d.amount, 0);
-    const pendingDepositAmount = state.depositRequests
+    const activeKey = sessionUsername?.trim().toLowerCase() ?? '';
+    const isOwnerSession = !activeKey || isOwnerUsername(activeKey);
+    const matchingUserRow = !isOwnerSession
+      ? state.adminUsers.find((u) => u.username.trim().toLowerCase() === activeKey)
+      : undefined;
+    const scopedDeposits = isOwnerSession
+      ? state.depositRequests
+      : state.depositRequests.filter((d) => {
+          const owner = resolveDepositOwner(d, state.adminUsers, state.profile);
+          return owner.username.trim().toLowerCase() === activeKey;
+        });
+    const totalApprovedDeposits = Math.max(
+      matchingUserRow?.totalDeposits ?? 0,
+      scopedDeposits
+        .filter((d) => d.status === 'Approved')
+        .reduce((sum, d) => sum + d.amount, 0)
+    );
+    const pendingDepositAmount = scopedDeposits
       .filter((d) => d.status === 'Pending')
       .reduce((sum, d) => sum + d.amount, 0);
     const hasApprovedDeposit = totalApprovedDeposits > 0;
@@ -6201,6 +6424,16 @@ export function FarmProvider({ children }: { children: React.ReactNode }) {
     };
   }, [state, sessionUsername]);
 
+  const effectiveState = useMemo<FarmState>(() => {
+    if (!sessionUsername || isOwnerUsername(sessionUsername)) return state;
+    const activeBalance = getActiveWalletBalance(state, sessionUsername);
+    if (activeBalance === state.walletBalance) return state;
+    return {
+      ...state,
+      walletBalance: activeBalance,
+    };
+  }, [sessionUsername, state]);
+
   const isAdmin = useMemo(() => {
     if (!sessionUsername) return false;
     const activeAccount = accounts.find(
@@ -6215,7 +6448,7 @@ export function FarmProvider({ children }: { children: React.ReactNode }) {
 
   const value = useMemo<FarmContextValue>(
     () => ({
-      state,
+      state: effectiveState,
       authStage,
       hasCompletedOnboarding,
       isAuthenticated: Boolean(sessionUsername),
@@ -6303,7 +6536,7 @@ export function FarmProvider({ children }: { children: React.ReactNode }) {
       adminToggleAccountActive,
     }),
     [
-      state,
+      effectiveState,
       authStage,
       hasCompletedOnboarding,
       sessionUsername,

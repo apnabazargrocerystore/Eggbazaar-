@@ -182,6 +182,7 @@ export interface AdminDirectoryUser {
   walletBalance: number;
   totalDeposits?: number;
   totalWithdrawn: number;
+  walletUpdatedAt?: number;
   status: 'Active' | 'Suspended' | 'Banned';
   banReason?: string;
   banInstructions?: string;
