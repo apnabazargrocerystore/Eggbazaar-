@@ -25,6 +25,7 @@ import {
 import type {
   AccountPreferences,
   AdminAccount,
+  AdminDepositItem,
   AdminDirectoryUser,
   AdminLiveAlert,
   AdminRole,
@@ -541,6 +542,208 @@ function normalizePhoneDigits(raw: string): string {
   return raw.replace(/\D/g, '');
 }
 
+function normalizePkPhone11(raw?: string): string {
+  const digits = normalizePhoneDigits(raw ?? '');
+  if (digits.length === 12 && digits.startsWith('92')) return `0${digits.slice(2)}`;
+  if (digits.length === 10 && digits.startsWith('3')) return `0${digits}`;
+  return digits;
+}
+
+function resolveDepositOwner(
+  req: { username?: string; senderName?: string; senderNumber?: string },
+  adminUsers: AdminDirectoryUser[],
+  fallbackProfile: { username: string; displayName: string; phone?: string }
+): {
+  username: string;
+  displayName: string;
+  phone: string;
+  matchedAdminUser: AdminDirectoryUser | null;
+} {
+  const cleanUname = req.username?.trim().toLowerCase() ?? '';
+  if (cleanUname) {
+    const byUname = adminUsers.find((u) => u.username.trim().toLowerCase() === cleanUname);
+    if (byUname) {
+      return {
+        username: byUname.username,
+        displayName: byUname.displayName,
+        phone: byUname.phone ?? '',
+        matchedAdminUser: byUname,
+      };
+    }
+    if (cleanUname === fallbackProfile.username.trim().toLowerCase()) {
+      return {
+        username: fallbackProfile.username,
+        displayName: fallbackProfile.displayName,
+        phone: fallbackProfile.phone ?? '',
+        matchedAdminUser: null,
+      };
+    }
+    return {
+      username: req.username!.trim(),
+      displayName: req.senderName?.trim() || req.username!.trim(),
+      phone: req.senderNumber?.trim() || '',
+      matchedAdminUser: null,
+    };
+  }
+
+  const reqPhone = normalizePkPhone11(req.senderNumber);
+  if (reqPhone.length === 11) {
+    const byPhone = adminUsers.find((u) => normalizePkPhone11(u.phone) === reqPhone);
+    if (byPhone) {
+      return {
+        username: byPhone.username,
+        displayName: byPhone.displayName,
+        phone: byPhone.phone ?? '',
+        matchedAdminUser: byPhone,
+      };
+    }
+  }
+
+  const reqName = req.senderName?.trim().toLowerCase() ?? '';
+  if (reqName) {
+    const byName = adminUsers.find((u) => u.displayName.trim().toLowerCase() === reqName);
+    if (byName) {
+      return {
+        username: byName.username,
+        displayName: byName.displayName,
+        phone: byName.phone ?? '',
+        matchedAdminUser: byName,
+      };
+    }
+  }
+
+  return {
+    username: fallbackProfile.username,
+    displayName: req.senderName?.trim() || fallbackProfile.displayName,
+    phone: req.senderNumber?.trim() || fallbackProfile.phone || '',
+    matchedAdminUser: null,
+  };
+}
+
+function mergeDepositLists(
+  primary: DepositRequest[],
+  secondary: DepositRequest[],
+  decisions: Map<
+    string,
+    {
+      status: 'Approved' | 'Rejected';
+      reviewedAt: string;
+      rejectReason?: string;
+      username?: string;
+    }
+  >
+): DepositRequest[] {
+  const byId = new Map<string, DepositRequest>();
+  const order: string[] = [];
+
+  const upsert = (item: DepositRequest) => {
+    if (!item?.id) return;
+    const prev = byId.get(item.id);
+    if (!prev) {
+      byId.set(item.id, item);
+      order.push(item.id);
+      return;
+    }
+    const prevDecided = prev.status !== 'Pending';
+    const nextDecided = item.status !== 'Pending';
+    if (prevDecided && !nextDecided) {
+      byId.set(item.id, {
+        ...item,
+        status: prev.status,
+        reviewedAt: prev.reviewedAt ?? item.reviewedAt,
+        rejectReason: prev.rejectReason ?? item.rejectReason,
+        username: prev.username ?? item.username,
+      });
+    } else if (!prevDecided && nextDecided) {
+      byId.set(item.id, {
+        ...prev,
+        ...item,
+        username: item.username ?? prev.username,
+      });
+    } else {
+      byId.set(item.id, {
+        ...prev,
+        ...item,
+        username: prev.username ?? item.username,
+      });
+    }
+  };
+
+  primary.forEach(upsert);
+  secondary.forEach(upsert);
+
+  return order.map((id) => {
+    const item = byId.get(id)!;
+    const dec = decisions.get(id);
+    if (dec && item.status === 'Pending') {
+      return {
+        ...item,
+        status: dec.status,
+        reviewedAt: dec.reviewedAt,
+        rejectReason: dec.rejectReason ?? item.rejectReason,
+        username: dec.username ?? item.username,
+      };
+    }
+    return item;
+  });
+}
+
+function mergeAdminDepositLists(
+  primary: AdminDepositItem[],
+  secondary: AdminDepositItem[],
+  decisions: Map<
+    string,
+    {
+      status: 'Approved' | 'Rejected';
+      reviewedAt: string;
+      rejectReason?: string;
+      username?: string;
+    }
+  >
+): AdminDepositItem[] {
+  const byId = new Map<string, AdminDepositItem>();
+  const order: string[] = [];
+
+  const upsert = (item: AdminDepositItem) => {
+    if (!item?.id) return;
+    const prev = byId.get(item.id);
+    if (!prev) {
+      byId.set(item.id, item);
+      order.push(item.id);
+      return;
+    }
+    const prevDecided = prev.status !== 'Pending';
+    const nextDecided = item.status !== 'Pending';
+    if (prevDecided && !nextDecided) {
+      byId.set(item.id, {
+        ...item,
+        status: prev.status,
+        reviewedAt: prev.reviewedAt ?? item.reviewedAt,
+        rejectReason: prev.rejectReason ?? item.rejectReason,
+      });
+    } else {
+      byId.set(item.id, { ...prev, ...item });
+    }
+  };
+
+  primary.forEach(upsert);
+  secondary.forEach(upsert);
+
+  return order.map((id) => {
+    const item = byId.get(id)!;
+    const dec = decisions.get(id);
+    if (dec && item.status === 'Pending') {
+      return {
+        ...item,
+        status: dec.status,
+        reviewedAt: dec.reviewedAt,
+        rejectReason: dec.rejectReason ?? item.rejectReason,
+      };
+    }
+    return item;
+  });
+}
+
 function isFakePhonePattern(digits: string): boolean {
   if (/^(\d)\1+$/.test(digits)) return true; // 00000000000, 11111111111
   if (digits === '12345678901' || digits === '01234567890' || digits === '98765432109') return true;
@@ -1032,6 +1235,18 @@ export function FarmProvider({ children }: { children: React.ReactNode }) {
   const pendingLocalAccountsRef = useRef<LocalAccount[]>([]);
   const pendingLocalUsersRef = useRef<AdminDirectoryUser[]>([]);
   const pendingLocalAlertsRef = useRef<AdminLiveAlert[]>([]);
+  const pendingLocalDepositsRef = useRef<DepositRequest[]>([]);
+  const pendingDepositDecisionsRef = useRef<
+    Map<
+      string,
+      {
+        status: 'Approved' | 'Rejected';
+        reviewedAt: string;
+        rejectReason?: string;
+        username?: string;
+      }
+    >
+  >(new Map());
   const accountsRef = useRef<LocalAccount[]>(accounts);
   const sessionUsernameRef = useRef<string | null>(sessionUsername);
   accountsRef.current = accounts;
@@ -1174,6 +1389,313 @@ export function FarmProvider({ children }: { children: React.ReactNode }) {
     []
   );
 
+  const persistNewDepositToCloud = useCallback(
+    async (
+      newReq: DepositRequest,
+      depAlert: AdminLiveAlert,
+      txEntry: FarmTransaction,
+      notifEntry: FarmNotification
+    ) => {
+      const stateDocRef = doc(db, 'app_state', 'global');
+      const applyToRemote = (rawPayload: FarmState): FarmState => {
+        const cleanRemote = sanitizeFarmState(rawPayload);
+        const existingDeposits = Array.isArray(cleanRemote.depositRequests)
+          ? cleanRemote.depositRequests
+          : [];
+        const hasDep = existingDeposits.some((d) => d.id === newReq.id);
+        const mergedDeposits = mergeDepositLists(
+          hasDep ? existingDeposits : [newReq, ...existingDeposits],
+          pendingLocalDepositsRef.current,
+          pendingDepositDecisionsRef.current
+        );
+        const existingAlerts = Array.isArray(cleanRemote.adminLiveAlerts)
+          ? cleanRemote.adminLiveAlerts
+          : [];
+        const mergedAlerts = existingAlerts.some((a) => a.id === depAlert.id)
+          ? existingAlerts
+          : [depAlert, ...existingAlerts].slice(0, 50);
+        const existingTxs = Array.isArray(cleanRemote.transactions) ? cleanRemote.transactions : [];
+        const mergedTxs = existingTxs.some((t) => t.id === txEntry.id)
+          ? existingTxs
+          : [txEntry, ...existingTxs];
+        const existingNotifs = Array.isArray(cleanRemote.notifications)
+          ? cleanRemote.notifications
+          : [];
+        const mergedNotifs = existingNotifs.some((n) => n.id === notifEntry.id)
+          ? existingNotifs
+          : [notifEntry, ...existingNotifs];
+        return stripUndefinedDeep({
+          ...cleanRemote,
+          depositRequests: mergedDeposits,
+          adminLiveAlerts: mergedAlerts,
+          transactions: mergedTxs,
+          notifications: mergedNotifs,
+        });
+      };
+
+      try {
+        try {
+          await runTransaction(db, async (tx) => {
+            const snap = await tx.get(stateDocRef);
+            if (!snap.exists()) return;
+            const rawPayload = (snap.data() as { payload?: FarmState })?.payload;
+            if (!rawPayload || !Array.isArray(rawPayload.plans)) return;
+            const nextPayload = applyToRemote(rawPayload);
+            const { coopSecondsRemaining: _skip, ...fpObj } = nextPayload;
+            lastCloudStateFingerprintRef.current = JSON.stringify(fpObj);
+            tx.set(stateDocRef, { payload: nextPayload, updatedAt: Date.now() }, { merge: true });
+          });
+        } catch {
+          const snap = await getDoc(stateDocRef);
+          if (!snap.exists()) return;
+          const rawPayload = (snap.data() as { payload?: FarmState })?.payload;
+          if (!rawPayload || !Array.isArray(rawPayload.plans)) return;
+          const nextPayload = applyToRemote(rawPayload);
+          const { coopSecondsRemaining: _skip, ...fpObj } = nextPayload;
+          lastCloudStateFingerprintRef.current = JSON.stringify(fpObj);
+          await setDoc(stateDocRef, { payload: nextPayload, updatedAt: Date.now() }, { merge: true });
+        }
+        pendingLocalDepositsRef.current = pendingLocalDepositsRef.current.filter(
+          (d) => d.id !== newReq.id
+        );
+      } catch (error) {
+        logFirestoreSyncError(error, OperationType.WRITE, 'app_state/global');
+      }
+    },
+    []
+  );
+
+  const persistDepositDecisionToCloud = useCallback(
+    async (
+      id: string,
+      status: 'Approved' | 'Rejected',
+      opts: {
+        reason: string;
+        reviewedAt: string;
+        adminEmail: string;
+        auditLog?: AuditLogEntry;
+      }
+    ): Promise<{ ok: boolean; error?: string; username?: string; amount?: number }> => {
+      const stateDocRef = doc(db, 'app_state', 'global');
+      let resolvedUsername = '';
+      let resolvedAmount = 0;
+
+      const applyDecision = (rawPayload: FarmState): FarmState | null => {
+        const cleanRemote = sanitizeFarmState(rawPayload);
+        const allKnownUsers = mergeAdminUsers(
+          cleanRemote.adminUsers,
+          pendingLocalUsersRef.current,
+          accountsRef.current
+        );
+        const depTarget = cleanRemote.depositRequests.find((r) => r.id === id);
+        const adminTarget = cleanRemote.adminDeposits.find((d) => d.id === id);
+        const target = depTarget ?? adminTarget;
+        if (!target) return null;
+
+        resolvedAmount = target.amount;
+        if (target.status !== 'Pending') {
+          resolvedUsername =
+            (adminTarget?.username ??
+              resolveDepositOwner(target, allKnownUsers, cleanRemote.profile).username) ||
+            cleanRemote.profile.username;
+          return null;
+        }
+
+        const owner = depTarget
+          ? resolveDepositOwner(depTarget, allKnownUsers, cleanRemote.profile)
+          : {
+              username: adminTarget!.username,
+              displayName:
+                allKnownUsers.find(
+                  (u) => u.username.toLowerCase() === adminTarget!.username.toLowerCase()
+                )?.displayName ?? adminTarget!.username,
+              phone: '',
+              matchedAdminUser:
+                allKnownUsers.find(
+                  (u) => u.username.toLowerCase() === adminTarget!.username.toLowerCase()
+                ) ?? null,
+            };
+
+        resolvedUsername = owner.username;
+        const ownerKey = owner.username.trim().toLowerCase();
+        const isRootProfileOwner =
+          ownerKey === cleanRemote.profile.username.trim().toLowerCase();
+
+        const nextDepositRequests = depTarget
+          ? cleanRemote.depositRequests.map((r) =>
+              r.id === id
+                ? {
+                    ...r,
+                    username: owner.username,
+                    status,
+                    reviewedAt: opts.reviewedAt,
+                    ...(status === 'Rejected' ? { rejectReason: opts.reason } : {}),
+                  }
+                : r
+            )
+          : cleanRemote.depositRequests;
+
+        const nextAdminDeposits = adminTarget
+          ? cleanRemote.adminDeposits.map((d) =>
+              d.id === id
+                ? {
+                    ...d,
+                    status,
+                    reviewedAt: opts.reviewedAt,
+                    ...(status === 'Rejected' ? { rejectReason: opts.reason } : {}),
+                  }
+                : d
+            )
+          : cleanRemote.adminDeposits;
+
+        const nextAdminUsers =
+          status === 'Approved'
+            ? allKnownUsers.map((u) =>
+                u.username.trim().toLowerCase() === ownerKey
+                  ? {
+                      ...u,
+                      walletBalance: (u.walletBalance ?? 0) + target.amount,
+                      totalDeposits: (u.totalDeposits ?? 0) + target.amount,
+                    }
+                  : u
+              )
+            : allKnownUsers;
+
+        const shouldCreditRootWallet =
+          status === 'Approved' && (isRootProfileOwner || !owner.matchedAdminUser);
+        const nextWalletBalance = shouldCreditRootWallet
+          ? cleanRemote.walletBalance + target.amount
+          : cleanRemote.walletBalance;
+
+        const beforeBal = owner.matchedAdminUser
+          ? owner.matchedAdminUser.walletBalance ?? 0
+          : cleanRemote.walletBalance;
+
+        const nextLedger =
+          status === 'Approved'
+            ? [
+                {
+                  id: `ldg-${Date.now()}`,
+                  username: owner.username,
+                  type: 'deposit' as const,
+                  amount: target.amount,
+                  balanceBefore: beforeBal,
+                  balanceAfter: beforeBal + target.amount,
+                  refId: target.tid,
+                  note: `${target.providerLabel} deposit approved (${opts.reason})`,
+                  createdBy: opts.adminEmail,
+                  timestamp: opts.reviewedAt,
+                },
+                ...cleanRemote.ledgerEntries,
+              ]
+            : cleanRemote.ledgerEntries;
+
+        const nextAuditLogs = opts.auditLog
+          ? cleanRemote.auditLogs.some((a) => a.id === opts.auditLog!.id)
+            ? cleanRemote.auditLogs
+            : [opts.auditLog, ...cleanRemote.auditLogs]
+          : cleanRemote.auditLogs;
+
+        const nextTransactions = depTarget
+          ? cleanRemote.transactions.map((tx) =>
+              tx.id === `tx-${id}`
+                ? {
+                    ...tx,
+                    title:
+                      status === 'Approved'
+                        ? `Deposit Approved (${target.providerLabel})`
+                        : `Deposit Rejected (${target.providerLabel})`,
+                    detail:
+                      status === 'Approved'
+                        ? `${depTarget.senderName ? `${depTarget.senderName} · ` : ''}TID: ${target.tid} · Added to EggBazaar Wallet`
+                        : `TID: ${target.tid} · Reason: ${opts.reason}`,
+                    method: status === 'Approved' ? target.providerLabel : 'Rejected',
+                  }
+                : tx
+            )
+          : cleanRemote.transactions;
+
+        const notifId = `notif-depdec-${status.toLowerCase()}-${id}`;
+        const nextNotifications = depTarget
+          ? cleanRemote.notifications.some((n) => n.id === notifId)
+            ? cleanRemote.notifications
+            : [
+                {
+                  id: notifId,
+                  title:
+                    status === 'Approved'
+                      ? 'Deposit Approved!'
+                      : `Deposit Rejected (${formatRupees(target.amount)})`,
+                  body:
+                    status === 'Approved'
+                      ? `${formatRupees(target.amount)} via ${target.providerLabel} (TID: ${target.tid}) added to @${owner.username}'s wallet.`
+                      : `Reason: ${opts.reason}`,
+                  time: 'Just now',
+                  read: false,
+                  targetScreen: 'deposit' as const,
+                },
+                ...cleanRemote.notifications,
+              ]
+          : cleanRemote.notifications;
+
+        return stripUndefinedDeep({
+          ...cleanRemote,
+          walletBalance: nextWalletBalance,
+          depositRequests: nextDepositRequests,
+          adminDeposits: nextAdminDeposits,
+          adminUsers: nextAdminUsers,
+          ledgerEntries: nextLedger,
+          auditLogs: nextAuditLogs,
+          transactions: nextTransactions,
+          notifications: nextNotifications,
+        });
+      };
+
+      try {
+        try {
+          await runTransaction(db, async (tx) => {
+            const snap = await tx.get(stateDocRef);
+            if (!snap.exists()) {
+              throw new Error('Cloud database document not found.');
+            }
+            const rawPayload = (snap.data() as { payload?: FarmState })?.payload;
+            if (!rawPayload || !Array.isArray(rawPayload.plans)) {
+              throw new Error('Cloud state is invalid.');
+            }
+            const nextPayload = applyDecision(rawPayload);
+            if (!nextPayload) return;
+            const { coopSecondsRemaining: _skip, ...fpObj } = nextPayload;
+            lastCloudStateFingerprintRef.current = JSON.stringify(fpObj);
+            tx.set(stateDocRef, { payload: nextPayload, updatedAt: Date.now() }, { merge: true });
+          });
+        } catch {
+          const snap = await getDoc(stateDocRef);
+          if (!snap.exists()) {
+            throw new Error('Could not reach cloud database.');
+          }
+          const rawPayload = (snap.data() as { payload?: FarmState })?.payload;
+          if (!rawPayload || !Array.isArray(rawPayload.plans)) {
+            throw new Error('Cloud state is invalid.');
+          }
+          const nextPayload = applyDecision(rawPayload);
+          if (nextPayload) {
+            const { coopSecondsRemaining: _skip, ...fpObj } = nextPayload;
+            lastCloudStateFingerprintRef.current = JSON.stringify(fpObj);
+            await setDoc(stateDocRef, { payload: nextPayload, updatedAt: Date.now() }, { merge: true });
+          }
+        }
+        pendingDepositDecisionsRef.current.delete(id);
+        return { ok: true, username: resolvedUsername, amount: resolvedAmount };
+      } catch (error) {
+        pendingDepositDecisionsRef.current.delete(id);
+        const msg = error instanceof Error ? error.message : String(error);
+        logFirestoreSyncError(error, OperationType.WRITE, 'app_state/global');
+        return { ok: false, error: msg };
+      }
+    },
+    []
+  );
+
   const refreshCloudData = useCallback(async (): Promise<{ users: number; error?: string }> => {
     try {
       const accountsDocRef = doc(db, 'accounts', 'registry');
@@ -1233,6 +1755,16 @@ export function FarmProvider({ children }: { children: React.ReactNode }) {
         const rawPayload = (stSnap.data() as { payload?: FarmState })?.payload;
         if (rawPayload && Array.isArray(rawPayload.plans)) {
           const cleanNext = sanitizeFarmState(rawPayload);
+          // Clear any pending deposit decision once Firestore confirms it
+          [...cleanNext.depositRequests, ...cleanNext.adminDeposits].forEach((d) => {
+            const dec = pendingDepositDecisionsRef.current.get(d.id);
+            if (dec && d.status === dec.status) {
+              pendingDepositDecisionsRef.current.delete(d.id);
+            }
+          });
+          pendingLocalDepositsRef.current = pendingLocalDepositsRef.current.filter(
+            (ld) => !cleanNext.depositRequests.some((d) => d.id === ld.id)
+          );
           const mergedUsers = mergeAdminUsers(
             cleanNext.adminUsers,
             [...pendingLocalUsersRef.current],
@@ -1247,6 +1779,16 @@ export function FarmProvider({ children }: { children: React.ReactNode }) {
               [...pendingLocalUsersRef.current, ...prev.adminUsers],
               mergedAccs
             );
+            const finalDeposits = mergeDepositLists(
+              cleanNext.depositRequests,
+              pendingLocalDepositsRef.current,
+              pendingDepositDecisionsRef.current
+            );
+            const finalAdminDeposits = mergeAdminDepositLists(
+              cleanNext.adminDeposits,
+              prev.adminDeposits,
+              pendingDepositDecisionsRef.current
+            );
             totalRealUsers = finalUsers.length;
             const activeUname = sessionUsernameRef.current;
             const activeAcc = activeUname
@@ -1256,6 +1798,8 @@ export function FarmProvider({ children }: { children: React.ReactNode }) {
               : null;
             return {
               ...cleanNext,
+              depositRequests: finalDeposits,
+              adminDeposits: finalAdminDeposits,
               profile: activeAcc
                 ? {
                     ...cleanNext.profile,
@@ -1336,9 +1880,24 @@ export function FarmProvider({ children }: { children: React.ReactNode }) {
         const fp = JSON.stringify(restClean);
         const hadDummyData = rawFp !== fp;
 
+        // Clear confirmed pending local deposits and decisions from remote snapshot
+        [...cleanNext.depositRequests, ...cleanNext.adminDeposits].forEach((d) => {
+          const dec = pendingDepositDecisionsRef.current.get(d.id);
+          if (dec && d.status === dec.status) {
+            pendingDepositDecisionsRef.current.delete(d.id);
+          }
+        });
+        pendingLocalDepositsRef.current = pendingLocalDepositsRef.current.filter(
+          (ld) => !cleanNext.depositRequests.some((d) => d.id === ld.id)
+        );
+        const hasPendingDepositWork =
+          pendingLocalDepositsRef.current.length > 0 ||
+          pendingDepositDecisionsRef.current.size > 0;
+
         if (
           !hadDummyData &&
           pendingLocalUsersRef.current.length === 0 &&
+          !hasPendingDepositWork &&
           fp === lastCloudStateFingerprintRef.current
         ) {
           return;
@@ -1351,8 +1910,8 @@ export function FarmProvider({ children }: { children: React.ReactNode }) {
           !newestAlert!.read;
         latestAlertIdRef.current = newestAlert?.id ?? null;
 
-        if (!hadDummyData && pendingLocalUsersRef.current.length === 0) {
-          // Only suppress echoing back when Firestore was already clean and no pending signup needs merging
+        if (!hadDummyData && pendingLocalUsersRef.current.length === 0 && !hasPendingDepositWork) {
+          // Only suppress echoing back when Firestore was already clean and no pending signup/deposit needs merging
           lastCloudStateFingerprintRef.current = fp;
           isCloudStateIncomingRef.current = true;
           isExternalStateSyncRef.current = true;
@@ -1366,6 +1925,16 @@ export function FarmProvider({ children }: { children: React.ReactNode }) {
             cleanNext.adminUsers,
             [...pendingLocalUsersRef.current, ...prev.adminUsers],
             allKnownAccounts
+          );
+          const mergedDeposits = mergeDepositLists(
+            cleanNext.depositRequests,
+            pendingLocalDepositsRef.current,
+            pendingDepositDecisionsRef.current
+          );
+          const mergedAdminDeposits = mergeAdminDepositLists(
+            cleanNext.adminDeposits,
+            prev.adminDeposits,
+            pendingDepositDecisionsRef.current
           );
           const existingAlertIds = new Set(
             (cleanNext.adminLiveAlerts ?? []).map((a) => a.id)
@@ -1405,6 +1974,8 @@ export function FarmProvider({ children }: { children: React.ReactNode }) {
 
           return {
             ...cleanNext,
+            depositRequests: mergedDeposits,
+            adminDeposits: mergedAdminDeposits,
             profile: keepProfile,
             referrals: keepReferrals,
             adminUsers: mergedUsers,
@@ -1619,8 +2190,20 @@ export function FarmProvider({ children }: { children: React.ReactNode }) {
               ...(cleanedLocal.adminLiveAlerts ?? []),
               ...remoteAlerts.filter((a) => !alertIds.has(a.id)),
             ].slice(0, 50);
+            const mergedDeposits = mergeDepositLists(
+              cleanedLocal.depositRequests ?? [],
+              [...pendingLocalDepositsRef.current, ...(remotePayload?.depositRequests ?? [])],
+              pendingDepositDecisionsRef.current
+            );
+            const mergedAdminDeposits = mergeAdminDepositLists(
+              cleanedLocal.adminDeposits ?? [],
+              remotePayload?.adminDeposits ?? [],
+              pendingDepositDecisionsRef.current
+            );
             const finalPayload = stripUndefinedDeep({
               ...cleanedLocal,
+              depositRequests: mergedDeposits,
+              adminDeposits: mergedAdminDeposits,
               adminUsers: mergedUsers,
               adminLiveAlerts: mergedAlerts,
             });
@@ -1641,8 +2224,20 @@ export function FarmProvider({ children }: { children: React.ReactNode }) {
                   accountsRef.current
                 )
               : cleanedLocal.adminUsers ?? [];
+            const mergedDeposits = mergeDepositLists(
+              cleanedLocal.depositRequests ?? [],
+              [...pendingLocalDepositsRef.current, ...(remotePayload?.depositRequests ?? [])],
+              pendingDepositDecisionsRef.current
+            );
+            const mergedAdminDeposits = mergeAdminDepositLists(
+              cleanedLocal.adminDeposits ?? [],
+              remotePayload?.adminDeposits ?? [],
+              pendingDepositDecisionsRef.current
+            );
             const finalPayload = stripUndefinedDeep({
               ...cleanedLocal,
+              depositRequests: mergedDeposits,
+              adminDeposits: mergedAdminDeposits,
               adminUsers: mergedUsers,
             });
             lastCloudStateFingerprintRef.current = JSON.stringify(finalPayload);
@@ -3311,6 +3906,7 @@ export function FarmProvider({ children }: { children: React.ReactNode }) {
       const reqId = `dep-${now}`;
       const newReq: DepositRequest = {
         id: reqId,
+        username: state.profile.username,
         amount: cleanAmt,
         provider: method.id,
         providerLabel,
@@ -3323,55 +3919,57 @@ export function FarmProvider({ children }: { children: React.ReactNode }) {
         status: 'Pending',
         createdAt: ts,
       };
+      const depAlert: AdminLiveAlert = {
+        id: `alert-dep-${now}`,
+        kind: 'new_deposit',
+        title: 'New Deposit Request',
+        detail: `${state.profile.displayName} (@${state.profile.username}) · ${formatRupees(cleanAmt)} via ${providerLabel} · TID ${cleanTid}`,
+        amount: cleanAmt,
+        username: state.profile.username,
+        targetPage: 'deposits',
+        read: false,
+        timestamp: ts,
+      };
+      const txEntry: FarmTransaction = {
+        id: `tx-${reqId}`,
+        type: 'deposit',
+        title: `Deposit Request (${providerLabel})`,
+        detail: `${cleanSenderName ? `${cleanSenderName} · ` : ''}TID: ${cleanTid} · Waiting for admin approval`,
+        amountLabel: `+${formatRupees(cleanAmt)}`,
+        positive: true,
+        timestamp: ts,
+        method: 'Pending Approval',
+      };
+      const notifEntry: FarmNotification = {
+        id: `notif-${reqId}`,
+        title: 'Deposit Request Submitted',
+        body: `${formatRupees(cleanAmt)} via ${providerLabel} (TID: ${cleanTid}) is pending admin approval.`,
+        time: 'Just now',
+        read: false,
+        targetScreen: 'deposit',
+      };
 
-      setState((prev) => {
-        const depAlert: AdminLiveAlert = {
-          id: `alert-dep-${now}`,
-          kind: 'new_deposit',
-          title: 'New Deposit Request',
-          detail: `${prev.profile.displayName} (@${prev.profile.username}) · ${formatRupees(cleanAmt)} via ${providerLabel} · TID ${cleanTid}`,
-          amount: cleanAmt,
-          username: prev.profile.username,
-          targetPage: 'deposits',
-          read: false,
-          timestamp: ts,
-        };
-        return {
-          ...prev,
-          depositRequests: [newReq, ...prev.depositRequests],
-          adminLiveAlerts: [depAlert, ...(prev.adminLiveAlerts ?? [])].slice(0, 50),
-          transactions: [
-            {
-              id: `tx-${reqId}`,
-              type: 'deposit',
-              title: `Deposit Request (${providerLabel})`,
-              detail: `${cleanSenderName ? `${cleanSenderName} · ` : ''}TID: ${cleanTid} · Waiting for admin approval`,
-              amountLabel: `+${formatRupees(cleanAmt)}`,
-              positive: true,
-              timestamp: ts,
-              method: 'Pending Approval',
-            },
-            ...prev.transactions,
-          ],
-          notifications: [
-            {
-              id: `notif-${reqId}`,
-              title: 'Deposit Request Submitted',
-              body: `${formatRupees(cleanAmt)} via ${providerLabel} (TID: ${cleanTid}) is pending admin approval.`,
-              time: 'Just now',
-              read: false,
-              targetScreen: 'deposit',
-            },
-            ...prev.notifications,
-          ],
-        };
-      });
+      pendingLocalDepositsRef.current = [
+        newReq,
+        ...pendingLocalDepositsRef.current.filter((d) => d.id !== reqId),
+      ];
+
+      setState((prev) => ({
+        ...prev,
+        depositRequests: [newReq, ...prev.depositRequests],
+        adminLiveAlerts: [depAlert, ...(prev.adminLiveAlerts ?? [])].slice(0, 50),
+        transactions: [txEntry, ...prev.transactions],
+        notifications: [notifEntry, ...prev.notifications],
+      }));
+
+      void persistNewDepositToCloud(newReq, depAlert, txEntry, notifEntry);
 
       const msg = `Deposit request submitted! Waiting for admin approval.`;
       showToast(msg, 'info');
       return { ok: true, message: msg };
     },
     [
+      persistNewDepositToCloud,
       showToast,
       openAuthPrompt,
       sessionUsername,
@@ -3379,32 +3977,55 @@ export function FarmProvider({ children }: { children: React.ReactNode }) {
       state.adminSettings.maxDeposit,
       state.adminSettings.minDeposit,
       state.depositAccounts,
+      state.profile.displayName,
+      state.profile.username,
     ]
   );
 
   const approveDepositRequest = useCallback(
     (id: string) => {
-      let approvedAmt = 0;
-      let approvedProvider = '';
-      setState((prev) => {
-        const target = prev.depositRequests.find((r) => r.id === id);
-        if (!target || target.status !== 'Pending') return prev;
-        approvedAmt = target.amount;
-        approvedProvider = target.providerLabel;
+      const target = state.depositRequests.find((r) => r.id === id);
+      if (!target || target.status !== 'Pending') return;
+      const now = formatNowTimestamp();
+      const owner = resolveDepositOwner(target, state.adminUsers, state.profile);
+      const isRootProfileOwner =
+        owner.username.trim().toLowerCase() === state.profile.username.trim().toLowerCase();
 
+      pendingDepositDecisionsRef.current.set(id, {
+        status: 'Approved',
+        reviewedAt: now,
+        username: owner.username,
+      });
+
+      setState((prev) => {
+        const current = prev.depositRequests.find((r) => r.id === id);
+        if (!current || current.status !== 'Pending') return prev;
+        const ownerKey = owner.username.trim().toLowerCase();
+        const shouldCreditRoot = isRootProfileOwner || !owner.matchedAdminUser;
         return {
           ...prev,
-          walletBalance: prev.walletBalance + target.amount,
+          walletBalance: shouldCreditRoot ? prev.walletBalance + current.amount : prev.walletBalance,
           depositRequests: prev.depositRequests.map((r) =>
-            r.id === id ? { ...r, status: 'Approved', reviewedAt: formatNowTimestamp() } : r
+            r.id === id
+              ? { ...r, username: owner.username, status: 'Approved', reviewedAt: now }
+              : r
+          ),
+          adminUsers: prev.adminUsers.map((u) =>
+            u.username.trim().toLowerCase() === ownerKey
+              ? {
+                  ...u,
+                  walletBalance: (u.walletBalance ?? 0) + current.amount,
+                  totalDeposits: (u.totalDeposits ?? 0) + current.amount,
+                }
+              : u
           ),
           transactions: prev.transactions.map((tx) =>
             tx.id === `tx-${id}`
               ? {
                   ...tx,
-                  title: `Deposit Approved (${target.providerLabel})`,
-                  detail: `TID: ${target.tid} · Added to EggBazaar Wallet`,
-                  method: target.providerLabel,
+                  title: `Deposit Approved (${current.providerLabel})`,
+                  detail: `TID: ${current.tid} · Added to EggBazaar Wallet`,
+                  method: current.providerLabel,
                 }
               : tx
           ),
@@ -3412,7 +4033,7 @@ export function FarmProvider({ children }: { children: React.ReactNode }) {
             {
               id: `notif-app-${Date.now()}`,
               title: 'Deposit Approved!',
-              body: `${formatRupees(target.amount)} from ${target.providerLabel} has been added to your EggBazaar Wallet.`,
+              body: `${formatRupees(current.amount)} from ${current.providerLabel} has been added to @${owner.username}'s EggBazaar Wallet.`,
               time: 'Just now',
               read: false,
               targetScreen: 'deposit',
@@ -3422,41 +4043,84 @@ export function FarmProvider({ children }: { children: React.ReactNode }) {
         };
       });
 
-      if (approvedAmt > 0) {
-        showToast(
-          `Approved! ${formatRupees(approvedAmt)} (${approvedProvider}) added to wallet.`,
-          'success'
-        );
-      }
+      void persistDepositDecisionToCloud(id, 'Approved', {
+        reason: 'Approved by admin',
+        reviewedAt: now,
+        adminEmail: state.profile.email || OWNER_ADMIN_ACCOUNT.email,
+      });
+
+      showToast(
+        `Approved! ${formatRupees(target.amount)} (${target.providerLabel}) added to @${owner.username}'s wallet.`,
+        'success'
+      );
     },
-    [showToast]
+    [
+      persistDepositDecisionToCloud,
+      showToast,
+      state.adminUsers,
+      state.depositRequests,
+      state.profile,
+    ]
   );
 
   const rejectDepositRequest = useCallback(
     (id: string) => {
+      const target = state.depositRequests.find((r) => r.id === id);
+      if (!target || target.status !== 'Pending') return;
+      const now = formatNowTimestamp();
+      const owner = resolveDepositOwner(target, state.adminUsers, state.profile);
+
+      pendingDepositDecisionsRef.current.set(id, {
+        status: 'Rejected',
+        reviewedAt: now,
+        rejectReason: 'Rejected by admin',
+        username: owner.username,
+      });
+
       setState((prev) => {
-        const target = prev.depositRequests.find((r) => r.id === id);
-        if (!target || target.status !== 'Pending') return prev;
+        const current = prev.depositRequests.find((r) => r.id === id);
+        if (!current || current.status !== 'Pending') return prev;
         return {
           ...prev,
           depositRequests: prev.depositRequests.map((r) =>
-            r.id === id ? { ...r, status: 'Rejected', reviewedAt: formatNowTimestamp() } : r
+            r.id === id
+              ? {
+                  ...r,
+                  username: owner.username,
+                  status: 'Rejected',
+                  rejectReason: 'Rejected by admin',
+                  reviewedAt: now,
+                }
+              : r
           ),
           transactions: prev.transactions.map((tx) =>
             tx.id === `tx-${id}`
               ? {
                   ...tx,
-                  title: `Deposit Rejected (${target.providerLabel})`,
-                  detail: `TID: ${target.tid} · Rejected by admin`,
+                  title: `Deposit Rejected (${current.providerLabel})`,
+                  detail: `TID: ${current.tid} · Rejected by admin`,
                   method: 'Rejected',
                 }
               : tx
           ),
         };
       });
+
+      void persistDepositDecisionToCloud(id, 'Rejected', {
+        reason: 'Rejected by admin',
+        reviewedAt: now,
+        adminEmail: state.profile.email || OWNER_ADMIN_ACCOUNT.email,
+      });
+
       showToast('Deposit request rejected.', 'error');
     },
-    [showToast]
+    [
+      persistDepositDecisionToCloud,
+      showToast,
+      state.adminUsers,
+      state.depositRequests,
+      state.profile,
+    ]
   );
 
   const submitWithdrawalRequest = useCallback(
@@ -4503,19 +5167,15 @@ export function FarmProvider({ children }: { children: React.ReactNode }) {
   );
 
   const adminApproveDepositWithAudit = useCallback(
-    (id: string, isCurrentUser: boolean, note = 'Verified payment reference') => {
+    (id: string, _isCurrentUser: boolean, note = 'Verified payment reference') => {
       const cleanNote = note.trim() || 'Verified payment reference';
       const now = formatNowTimestamp();
 
       // Lookup in either list so a mismatched flag never blocks confirmation
       const currentTarget = state.depositRequests.find((r) => r.id === id);
       const adminTarget = state.adminDeposits.find((d) => d.id === id);
-      const resolvedCurrent = currentTarget
-        ? true
-        : adminTarget
-          ? false
-          : isCurrentUser;
-      const existing = resolvedCurrent ? currentTarget : adminTarget;
+      const isInDepositRequests = Boolean(currentTarget);
+      const existing = currentTarget ?? adminTarget;
 
       if (!existing) {
         showToast('Deposit request not found.', 'error');
@@ -4526,21 +5186,57 @@ export function FarmProvider({ children }: { children: React.ReactNode }) {
         return;
       }
 
-      const targetUsername = resolvedCurrent
-        ? state.profile.username
-        : (adminTarget?.username ?? 'user');
+      const owner = currentTarget
+        ? resolveDepositOwner(currentTarget, state.adminUsers, state.profile)
+        : {
+            username: adminTarget!.username,
+            displayName:
+              state.adminUsers.find(
+                (u) => u.username.toLowerCase() === adminTarget!.username.toLowerCase()
+              )?.displayName ?? adminTarget!.username,
+            phone: '',
+            matchedAdminUser:
+              state.adminUsers.find(
+                (u) => u.username.toLowerCase() === adminTarget!.username.toLowerCase()
+              ) ?? null,
+          };
+
+      const targetUsername = owner.username;
+      const targetKey = targetUsername.trim().toLowerCase();
+      const auditLog = makeAudit({
+        action: 'APPROVE_DEPOSIT',
+        targetType: 'deposit',
+        targetId: id,
+        targetLabel: `@${targetUsername} · ${formatRupees(existing.amount)}`,
+        oldValue: 'Pending',
+        newValue: 'Approved',
+        reason: cleanNote,
+      });
+
+      pendingDepositDecisionsRef.current.set(id, {
+        status: 'Approved',
+        reviewedAt: now,
+        username: targetUsername,
+      });
 
       setState((prev) => {
-        if (resolvedCurrent) {
+        if (isInDepositRequests) {
           const target = prev.depositRequests.find((r) => r.id === id);
           if (!target || target.status !== 'Pending') return prev;
+          const isRootOwner =
+            targetKey === prev.profile.username.trim().toLowerCase();
+          const matchedUser = prev.adminUsers.find(
+            (u) => u.username.trim().toLowerCase() === targetKey
+          );
+          const beforeBal = matchedUser ? matchedUser.walletBalance ?? 0 : prev.walletBalance;
+          const shouldCreditRoot = isRootOwner || !matchedUser;
           const ledger: LedgerEntry = {
             id: `ldg-${Date.now()}`,
-            username: prev.profile.username,
+            username: targetUsername,
             type: 'deposit',
             amount: target.amount,
-            balanceBefore: prev.walletBalance,
-            balanceAfter: prev.walletBalance + target.amount,
+            balanceBefore: beforeBal,
+            balanceAfter: beforeBal + target.amount,
             refId: target.tid,
             note: `${target.providerLabel} deposit approved (${cleanNote})`,
             createdBy: activeAdmin.email,
@@ -4548,9 +5244,20 @@ export function FarmProvider({ children }: { children: React.ReactNode }) {
           };
           return {
             ...prev,
-            walletBalance: prev.walletBalance + target.amount,
+            walletBalance: shouldCreditRoot ? prev.walletBalance + target.amount : prev.walletBalance,
             depositRequests: prev.depositRequests.map((r) =>
-              r.id === id ? { ...r, status: 'Approved', reviewedAt: now } : r
+              r.id === id
+                ? { ...r, username: targetUsername, status: 'Approved', reviewedAt: now }
+                : r
+            ),
+            adminUsers: prev.adminUsers.map((u) =>
+              u.username.trim().toLowerCase() === targetKey
+                ? {
+                    ...u,
+                    walletBalance: (u.walletBalance ?? 0) + target.amount,
+                    totalDeposits: (u.totalDeposits ?? 0) + target.amount,
+                  }
+                : u
             ),
             transactions: prev.transactions.map((tx) =>
               tx.id === `tx-${id}`
@@ -4564,9 +5271,9 @@ export function FarmProvider({ children }: { children: React.ReactNode }) {
             ),
             notifications: [
               {
-                id: `notif-dep-${Date.now()}`,
+                id: `notif-depdec-approved-${id}`,
                 title: 'Deposit Approved!',
-                body: `${formatRupees(target.amount)} via ${target.providerLabel} (TID: ${target.tid}) added to your wallet.`,
+                body: `${formatRupees(target.amount)} via ${target.providerLabel} (TID: ${target.tid}) added to @${targetUsername}'s wallet.`,
                 time: 'Just now',
                 read: false,
                 targetScreen: 'deposit',
@@ -4574,24 +5281,13 @@ export function FarmProvider({ children }: { children: React.ReactNode }) {
               ...prev.notifications,
             ],
             ledgerEntries: [ledger, ...prev.ledgerEntries],
-            auditLogs: [
-              makeAudit({
-                action: 'APPROVE_DEPOSIT',
-                targetType: 'deposit',
-                targetId: id,
-                targetLabel: `@${prev.profile.username} · ${formatRupees(target.amount)}`,
-                oldValue: 'Pending',
-                newValue: 'Approved',
-                reason: cleanNote,
-              }),
-              ...prev.auditLogs,
-            ],
+            auditLogs: [auditLog, ...prev.auditLogs],
           };
         }
 
         const target = prev.adminDeposits.find((d) => d.id === id);
         if (!target || target.status !== 'Pending') return prev;
-        const user = prev.adminUsers.find((u) => u.username === target.username);
+        const user = prev.adminUsers.find((u) => u.username.trim().toLowerCase() === targetKey);
         const before = user?.walletBalance ?? 0;
         const ledger: LedgerEntry = {
           id: `ldg-${Date.now()}`,
@@ -4611,28 +5307,31 @@ export function FarmProvider({ children }: { children: React.ReactNode }) {
             d.id === id ? { ...d, status: 'Approved', reviewedAt: now } : d
           ),
           adminUsers: prev.adminUsers.map((u) =>
-            u.username === target.username
+            u.username.trim().toLowerCase() === targetKey
               ? {
                   ...u,
-                  walletBalance: u.walletBalance + target.amount,
+                  walletBalance: (u.walletBalance ?? 0) + target.amount,
                   totalDeposits: (u.totalDeposits ?? 0) + target.amount,
                 }
               : u
           ),
           ledgerEntries: [ledger, ...prev.ledgerEntries],
-          auditLogs: [
-            makeAudit({
-              action: 'APPROVE_DEPOSIT',
-              targetType: 'deposit',
-              targetId: id,
-              targetLabel: `@${target.username} · ${formatRupees(target.amount)}`,
-              oldValue: 'Pending',
-              newValue: 'Approved',
-              reason: cleanNote,
-            }),
-            ...prev.auditLogs,
-          ],
+          auditLogs: [auditLog, ...prev.auditLogs],
         };
+      });
+
+      void persistDepositDecisionToCloud(id, 'Approved', {
+        reason: cleanNote,
+        reviewedAt: now,
+        adminEmail: activeAdmin.email,
+        auditLog,
+      }).then((res) => {
+        if (!res.ok) {
+          showToast(
+            `Approval could not save to cloud: ${res.error ?? 'Network error'}. Please tap Refresh and retry.`,
+            'error'
+          );
+        }
       });
 
       showToast(
@@ -4643,26 +5342,24 @@ export function FarmProvider({ children }: { children: React.ReactNode }) {
     [
       activeAdmin.email,
       makeAudit,
+      persistDepositDecisionToCloud,
       showToast,
       state.adminDeposits,
+      state.adminUsers,
       state.depositRequests,
-      state.profile.username,
+      state.profile,
     ]
   );
 
   const adminRejectDepositWithReason = useCallback(
-    (id: string, isCurrentUser: boolean, reason: string) => {
+    (id: string, _isCurrentUser: boolean, reason: string) => {
       const cleanReason = reason.trim() || 'Could not verify transaction ID';
       const now = formatNowTimestamp();
 
       const currentTarget = state.depositRequests.find((r) => r.id === id);
       const adminTarget = state.adminDeposits.find((d) => d.id === id);
-      const resolvedCurrent = currentTarget
-        ? true
-        : adminTarget
-          ? false
-          : isCurrentUser;
-      const existing = resolvedCurrent ? currentTarget : adminTarget;
+      const isInDepositRequests = Boolean(currentTarget);
+      const existing = currentTarget ?? adminTarget;
 
       if (!existing) {
         showToast('Deposit request not found.', 'error');
@@ -4673,12 +5370,34 @@ export function FarmProvider({ children }: { children: React.ReactNode }) {
         return;
       }
 
-      const targetUsername = resolvedCurrent
-        ? state.profile.username
-        : (adminTarget?.username ?? 'user');
+      const owner = currentTarget
+        ? resolveDepositOwner(currentTarget, state.adminUsers, state.profile)
+        : {
+            username: adminTarget!.username,
+            displayName: adminTarget!.username,
+            phone: '',
+            matchedAdminUser: null,
+          };
+      const targetUsername = owner.username;
+      const auditLog = makeAudit({
+        action: 'REJECT_DEPOSIT',
+        targetType: 'deposit',
+        targetId: id,
+        targetLabel: `@${targetUsername} · ${formatRupees(existing.amount)}`,
+        oldValue: 'Pending',
+        newValue: 'Rejected',
+        reason: cleanReason,
+      });
+
+      pendingDepositDecisionsRef.current.set(id, {
+        status: 'Rejected',
+        reviewedAt: now,
+        rejectReason: cleanReason,
+        username: targetUsername,
+      });
 
       setState((prev) => {
-        if (resolvedCurrent) {
+        if (isInDepositRequests) {
           const target = prev.depositRequests.find((r) => r.id === id);
           if (!target || target.status !== 'Pending') return prev;
           return {
@@ -4687,6 +5406,7 @@ export function FarmProvider({ children }: { children: React.ReactNode }) {
               r.id === id
                 ? {
                     ...r,
+                    username: targetUsername,
                     status: 'Rejected',
                     rejectReason: cleanReason,
                     reviewedAt: now,
@@ -4705,7 +5425,7 @@ export function FarmProvider({ children }: { children: React.ReactNode }) {
             ),
             notifications: [
               {
-                id: `notif-deprej-${Date.now()}`,
+                id: `notif-depdec-rejected-${id}`,
                 title: `Deposit Rejected (${formatRupees(target.amount)})`,
                 body: `Reason: ${cleanReason}`,
                 time: 'Just now',
@@ -4714,18 +5434,7 @@ export function FarmProvider({ children }: { children: React.ReactNode }) {
               },
               ...prev.notifications,
             ],
-            auditLogs: [
-              makeAudit({
-                action: 'REJECT_DEPOSIT',
-                targetType: 'deposit',
-                targetId: id,
-                targetLabel: `@${prev.profile.username} · ${formatRupees(target.amount)}`,
-                oldValue: 'Pending',
-                newValue: 'Rejected',
-                reason: cleanReason,
-              }),
-              ...prev.auditLogs,
-            ],
+            auditLogs: [auditLog, ...prev.auditLogs],
           };
         }
 
@@ -4743,24 +5452,36 @@ export function FarmProvider({ children }: { children: React.ReactNode }) {
                 }
               : d
           ),
-          auditLogs: [
-            makeAudit({
-              action: 'REJECT_DEPOSIT',
-              targetType: 'deposit',
-              targetId: id,
-              targetLabel: `@${target.username} · ${formatRupees(target.amount)}`,
-              oldValue: 'Pending',
-              newValue: 'Rejected',
-              reason: cleanReason,
-            }),
-            ...prev.auditLogs,
-          ],
+          auditLogs: [auditLog, ...prev.auditLogs],
         };
+      });
+
+      void persistDepositDecisionToCloud(id, 'Rejected', {
+        reason: cleanReason,
+        reviewedAt: now,
+        adminEmail: activeAdmin.email,
+        auditLog,
+      }).then((res) => {
+        if (!res.ok) {
+          showToast(
+            `Rejection could not save to cloud: ${res.error ?? 'Network error'}. Please tap Refresh and retry.`,
+            'error'
+          );
+        }
       });
 
       showToast(`Deposit rejected for @${targetUsername}.`, 'error');
     },
-    [makeAudit, showToast, state.adminDeposits, state.depositRequests, state.profile.username]
+    [
+      activeAdmin.email,
+      makeAudit,
+      persistDepositDecisionToCloud,
+      showToast,
+      state.adminDeposits,
+      state.adminUsers,
+      state.depositRequests,
+      state.profile,
+    ]
   );
 
   const adminApproveWithdrawalWithRef = useCallback(

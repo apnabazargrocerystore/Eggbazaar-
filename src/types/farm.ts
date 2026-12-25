@@ -27,6 +27,7 @@ export type RequestStatus = 'Pending' | 'Approved' | 'Rejected';
 
 export interface DepositRequest {
   id: string;
+  username?: string;
   amount: number;
   provider: string;
   providerLabel: string;

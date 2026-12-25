@@ -20,6 +20,7 @@ import {
   Percent,
   Phone,
   Receipt,
+  RefreshCw,
   Search,
   ShieldAlert,
   Smartphone,
@@ -69,10 +70,18 @@ function getProviderMeta(provider: string) {
   };
 }
 
+function normalizePkPhone11(raw?: string): string {
+  const digits = (raw ?? '').replace(/\D/g, '');
+  if (digits.length === 12 && digits.startsWith('92')) return `0${digits.slice(2)}`;
+  if (digits.length === 10 && digits.startsWith('3')) return `0${digits}`;
+  return digits;
+}
+
 export function AdminFinanceSection({ mode, canProcess, onConfirm }: Props) {
   const {
     state,
     showToast,
+    refreshCloudData,
     adminApproveDepositWithAudit,
     adminRejectDepositWithReason,
     adminApproveWithdrawalWithRef,
@@ -84,11 +93,27 @@ export function AdminFinanceSection({ mode, canProcess, onConfirm }: Props) {
   const [providerFilter, setProviderFilter] = useState<'all' | 'easypaisa' | 'jazzcash' | 'bank'>('all');
   const [previewImg, setPreviewImg] = useState<string | null>(null);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
+  const [refreshing, setRefreshing] = useState(false);
   const [lastAction, setLastAction] = useState<{
     tone: 'success' | 'danger';
     message: string;
     targetTab: RequestStatus;
   } | null>(null);
+
+  const handleRefresh = async () => {
+    if (refreshing) return;
+    setRefreshing(true);
+    try {
+      const res = await refreshCloudData();
+      if (res.error) {
+        showToast('Could not reach live database. Please check internet.', 'error');
+      } else {
+        showToast(`Synced latest ${mode} live.`, 'success');
+      }
+    } finally {
+      setRefreshing(false);
+    }
+  };
 
   useEffect(() => {
     setLastAction(null);
@@ -138,14 +163,38 @@ export function AdminFinanceSection({ mode, canProcess, onConfirm }: Props) {
   }, [state.adminUsers, state.profile]);
 
   const deposits = useMemo(() => {
+    const resolveUsername = (d: {
+      username?: string;
+      senderName?: string;
+      senderNumber?: string;
+    }): string => {
+      if (d.username?.trim()) return d.username.trim();
+      const phone = normalizePkPhone11(d.senderNumber);
+      if (phone.length === 11) {
+        const byPhone = state.adminUsers.find((u) => normalizePkPhone11(u.phone) === phone);
+        if (byPhone) return byPhone.username;
+      }
+      const name = d.senderName?.trim().toLowerCase() ?? '';
+      if (name) {
+        const byName = state.adminUsers.find(
+          (u) => u.displayName.trim().toLowerCase() === name
+        );
+        if (byName) return byName.username;
+      }
+      return state.profile.username;
+    };
+
     const merged = [
       ...state.depositRequests
         .filter((d) => d.id !== 'dep-seed-1')
-        .map((d) => ({
-          ...d,
-          username: state.profile.username,
-          isCurrentUser: true,
-        })),
+        .map((d) => {
+          const uname = resolveUsername(d);
+          return {
+            ...d,
+            username: uname,
+            isCurrentUser: uname.toLowerCase() === state.profile.username.toLowerCase(),
+          };
+        }),
       ...state.adminDeposits
         .filter((d) => !['adep-101', 'adep-102', 'adep-103'].includes(d.id))
         .map((d) => ({ ...d, isCurrentUser: false })),
@@ -156,7 +205,7 @@ export function AdminFinanceSection({ mode, canProcess, onConfirm }: Props) {
       tidCounts[key] = (tidCounts[key] ?? 0) + 1;
     });
     return { list: merged, tidCounts };
-  }, [state.adminDeposits, state.depositRequests, state.profile.username]);
+  }, [state.adminDeposits, state.adminUsers, state.depositRequests, state.profile.username]);
 
   const withdrawals = useMemo(() => {
     return [
@@ -276,23 +325,37 @@ export function AdminFinanceSection({ mode, canProcess, onConfirm }: Props) {
             </div>
           </div>
 
-          <div className="rounded-2xl bg-slate-950/25 backdrop-blur border border-white/15 px-4 py-3 flex items-center gap-4 shrink-0">
-            <div>
-              <span className="text-[10px] font-bold uppercase text-white/70 block">
-                Total Volume
-              </span>
-              <strong className="text-lg font-extrabold tabular-nums">
-                {formatRupees(grandTotal)}
-              </strong>
-            </div>
-            <div className="h-8 w-px bg-white/20" />
-            <div>
-              <span className="text-[10px] font-bold uppercase text-white/70 block">
-                Approved
-              </span>
-              <strong className="text-lg font-extrabold tabular-nums">
-                {approvalPct}%
-              </strong>
+          <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2.5 shrink-0">
+            <button
+              type="button"
+              onClick={() => void handleRefresh()}
+              disabled={refreshing}
+              className="inline-flex items-center justify-center gap-1.5 px-3.5 py-2.5 rounded-2xl bg-white/20 hover:bg-white/30 backdrop-blur border border-white/25 text-white text-xs font-extrabold transition min-h-[42px] disabled:opacity-60"
+            >
+              <RefreshCw
+                className={`w-3.5 h-3.5 ${refreshing ? 'animate-spin' : ''}`}
+                aria-hidden="true"
+              />
+              {refreshing ? 'Syncing...' : 'Refresh'}
+            </button>
+            <div className="rounded-2xl bg-slate-950/25 backdrop-blur border border-white/15 px-4 py-3 flex items-center gap-4">
+              <div>
+                <span className="text-[10px] font-bold uppercase text-white/70 block">
+                  Total Volume
+                </span>
+                <strong className="text-lg font-extrabold tabular-nums">
+                  {formatRupees(grandTotal)}
+                </strong>
+              </div>
+              <div className="h-8 w-px bg-white/20" />
+              <div>
+                <span className="text-[10px] font-bold uppercase text-white/70 block">
+                  Approved
+                </span>
+                <strong className="text-lg font-extrabold tabular-nums">
+                  {approvalPct}%
+                </strong>
+              </div>
             </div>
           </div>
         </div>
