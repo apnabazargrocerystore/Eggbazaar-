@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import {
   ArrowDownToLine,
   ArrowLeft,
@@ -52,6 +52,34 @@ type AdminPageId =
   | 'reports'
   | 'settings';
 
+const ADMIN_PAGE_KEY = 'pinkcoop_admin_page_v1';
+const VALID_ADMIN_PAGES = new Set<AdminPageId>([
+  'dashboard',
+  'users',
+  'deposits',
+  'withdrawals',
+  'hens',
+  'eggs',
+  'payments',
+  'referrals',
+  'notifications',
+  'tickets',
+  'reports',
+  'settings',
+]);
+
+function loadInitialAdminPage(): AdminPageId {
+  try {
+    const saved = sessionStorage.getItem(ADMIN_PAGE_KEY);
+    if (saved && VALID_ADMIN_PAGES.has(saved as AdminPageId)) {
+      return saved as AdminPageId;
+    }
+  } catch {
+    // Ignore
+  }
+  return 'dashboard';
+}
+
 interface Props {
   onNavigate: (screen: ScreenId) => void;
 }
@@ -68,7 +96,15 @@ export function AdminPanelScreen({ onNavigate }: Props) {
     showToast,
   } = useFarm();
 
-  const [page, setPage] = useState<AdminPageId>('dashboard');
+  const [page, setPage] = useState<AdminPageId>(() => loadInitialAdminPage());
+
+  useEffect(() => {
+    try {
+      sessionStorage.setItem(ADMIN_PAGE_KEY, page);
+    } catch {
+      // Ignore
+    }
+  }, [page]);
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [alertsOpen, setAlertsOpen] = useState(false);

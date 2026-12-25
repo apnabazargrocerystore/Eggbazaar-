@@ -56,7 +56,24 @@ const SESSION_KEY = 'pinkcoop_session_v1';
 const ONBOARDED_KEY = 'pinkcoop_onboarded_v1';
 const BLOCKED_SIGNUPS_KEY = 'pinkcoop_blocked_signups_v1';
 const PENDING_REF_KEY = 'pinkcoop_pending_ref_v1';
+const AUTH_STAGE_KEY = 'pinkcoop_auth_stage_v1';
+const SPLASH_SEEN_KEY = 'pinkcoop_splash_seen_tab_v1';
 const SYNC_CHANNEL_NAME = 'eggbazaar-realtime-sync';
+
+function loadInitialAuthStage(): AuthStage {
+  try {
+    if (sessionStorage.getItem(SPLASH_SEEN_KEY) === 'true') {
+      const saved = sessionStorage.getItem(AUTH_STAGE_KEY);
+      if (saved === 'app' || saved === 'login' || saved === 'signup' || saved === 'onboarding') {
+        return saved;
+      }
+      return 'app';
+    }
+  } catch {
+    // Ignore restricted sessionStorage environments
+  }
+  return 'splash';
+}
 
 export interface BuyHenReceipt {
   refId: string;
@@ -806,8 +823,8 @@ export function FarmProvider({ children }: { children: React.ReactNode }) {
   const [hasCompletedOnboarding, setHasCompletedOnboarding] = useState<boolean>(() =>
     loadOnboarded()
   );
-  // Always launch with the branded Splash screen so the user sees it immediately
-  const [authStage, setAuthStage] = useState<AuthStage>('splash');
+  // Show branded Splash on first open in a tab; on refresh restore the exact active stage
+  const [authStage, setAuthStage] = useState<AuthStage>(() => loadInitialAuthStage());
   const [replayPending, setReplayPending] = useState(false);
   const [pendingReferralCode, setPendingReferralCode] = useState<string>(() =>
     loadPendingReferralCode()
@@ -1186,7 +1203,22 @@ export function FarmProvider({ children }: { children: React.ReactNode }) {
 
   const dismissToast = useCallback(() => setToast(null), []);
 
+  useEffect(() => {
+    if (authStage === 'splash') return;
+    try {
+      sessionStorage.setItem(SPLASH_SEEN_KEY, 'true');
+      sessionStorage.setItem(AUTH_STAGE_KEY, authStage);
+    } catch {
+      // Ignore
+    }
+  }, [authStage]);
+
   const finishSplash = useCallback(() => {
+    try {
+      sessionStorage.setItem(SPLASH_SEEN_KEY, 'true');
+    } catch {
+      // Ignore
+    }
     if (replayPending) {
       setReplayPending(false);
       setAuthStage('onboarding');

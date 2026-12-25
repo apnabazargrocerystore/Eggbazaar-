@@ -12,6 +12,58 @@ import { HomeDashboard } from './screens/HomeDashboard';
 import { SplashScreen } from './screens/SplashScreen';
 import type { HenBreed, ScreenId } from './types/farm';
 
+const ACTIVE_SCREEN_KEY = 'pinkcoop_active_screen_v1';
+const SELECTED_BREED_KEY = 'pinkcoop_selected_breed_v1';
+const VALID_SCREENS = new Set<ScreenId>([
+  'home',
+  'buy-hen',
+  'buy-hen-qty',
+  'my-farm',
+  'sell-eggs',
+  'team-rewards',
+  'transactions',
+  'deposit',
+  'withdraw',
+  'my-account',
+  'admin',
+]);
+
+function readScreenFromHash(): ScreenId | null {
+  try {
+    const raw = window.location.hash.replace(/^#/, '').trim();
+    if (raw && VALID_SCREENS.has(raw as ScreenId)) {
+      return raw as ScreenId;
+    }
+  } catch {
+    // Ignore
+  }
+  return null;
+}
+
+function loadInitialScreen(): ScreenId {
+  const fromHash = readScreenFromHash();
+  if (fromHash) return fromHash;
+  try {
+    const saved = sessionStorage.getItem(ACTIVE_SCREEN_KEY);
+    if (saved && VALID_SCREENS.has(saved as ScreenId)) {
+      return saved as ScreenId;
+    }
+  } catch {
+    // Ignore
+  }
+  return 'home';
+}
+
+function loadInitialBreed(): HenBreed {
+  try {
+    const saved = sessionStorage.getItem(SELECTED_BREED_KEY);
+    if (saved === 'desi' || saved === 'farmi') return saved;
+  } catch {
+    // Ignore
+  }
+  return 'farmi';
+}
+
 const AdminPanelScreen = lazy(() =>
   import('./screens/AdminPanelScreen').then((m) => ({ default: m.AdminPanelScreen }))
 );
@@ -112,8 +164,8 @@ function PinkCoopRouter() {
     adminRedirectPending,
     clearAdminRedirect,
   } = useFarm();
-  const [screen, setScreen] = useState<ScreenId>('home');
-  const [selectedBreed, setSelectedBreed] = useState<HenBreed>('farmi');
+  const [screen, setScreen] = useState<ScreenId>(() => loadInitialScreen());
+  const [selectedBreed, setSelectedBreed] = useState<HenBreed>(() => loadInitialBreed());
   const [quickSupportTab, setQuickSupportTab] = useState<SupportTab>(null);
   const [dismissedIds, setDismissedIds] = useState<string[]>([]);
 
@@ -146,6 +198,44 @@ function PinkCoopRouter() {
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [closeAuthPrompt]);
+
+  useEffect(() => {
+    try {
+      sessionStorage.setItem(SELECTED_BREED_KEY, selectedBreed);
+    } catch {
+      // Ignore
+    }
+  }, [selectedBreed]);
+
+  useEffect(() => {
+    try {
+      sessionStorage.setItem(ACTIVE_SCREEN_KEY, screen);
+    } catch {
+      // Ignore
+    }
+    if (authStage === 'app') {
+      const targetHash = `#${screen}`;
+      if (window.location.hash !== targetHash) {
+        window.history.replaceState(
+          null,
+          '',
+          `${window.location.pathname}${window.location.search}${targetHash}`
+        );
+      }
+    }
+  }, [authStage, screen]);
+
+  useEffect(() => {
+    const onHashChange = () => {
+      const next = readScreenFromHash();
+      if (!next) return;
+      if (next === 'my-account' && !isAuthenticated) return;
+      if (next === 'admin' && !isAdmin) return;
+      setScreen(next);
+    };
+    window.addEventListener('hashchange', onHashChange);
+    return () => window.removeEventListener('hashchange', onHashChange);
+  }, [isAdmin, isAuthenticated]);
 
   useEffect(() => {
     if (adminRedirectPending && isAdmin) {
