@@ -208,19 +208,63 @@ export function AdminFinanceSection({ mode, canProcess, onConfirm }: Props) {
   }, [state.adminDeposits, state.adminUsers, state.depositRequests, state.profile.username]);
 
   const withdrawals = useMemo(() => {
-    return [
-      ...state.withdrawalRequests
-        .filter((w) => w.id !== 'wd-seed-1')
-        .map((w) => ({
-          ...w,
-          username: state.profile.username,
-          isCurrentUser: true,
-        })),
-      ...state.adminWithdrawals
-        .filter((w) => !['awd-201', 'awd-202'].includes(w.id))
-        .map((w) => ({ ...w, isCurrentUser: false })),
-    ];
-  }, [state.adminWithdrawals, state.withdrawalRequests, state.profile.username]);
+    const ownerKey = state.profile.username.trim().toLowerCase();
+    const resolveOwnerUsername = (w: {
+      username?: string;
+      accountNumber?: string;
+      accountTitle?: string;
+    }) => {
+      const explicit = (w.username ?? '').trim().toLowerCase();
+      if (explicit) {
+        const hit = state.adminUsers.find((u) => u.username.trim().toLowerCase() === explicit);
+        if (hit) return { username: hit.username, isCurrentUser: false };
+        if (explicit === ownerKey) return { username: state.profile.username, isCurrentUser: true };
+        return { username: w.username!, isCurrentUser: false };
+      }
+      const phone11 = normalizePkPhone11(w.accountNumber);
+      if (phone11) {
+        const hit = state.adminUsers.find((u) => normalizePkPhone11(u.phone) === phone11);
+        if (hit) return { username: hit.username, isCurrentUser: false };
+        if (normalizePkPhone11(state.profile.phone) === phone11) {
+          return { username: state.profile.username, isCurrentUser: true };
+        }
+      }
+      const titleLow = (w.accountTitle ?? '').trim().toLowerCase();
+      if (titleLow) {
+        const hit = state.adminUsers.find(
+          (u) => (u.displayName ?? '').trim().toLowerCase() === titleLow
+        );
+        if (hit) return { username: hit.username, isCurrentUser: false };
+      }
+      return { username: state.profile.username, isCurrentUser: true };
+    };
+
+    const byId = new Map<string, (typeof state.adminWithdrawals)[number] & { isCurrentUser: boolean }>();
+    const list: Array<(typeof state.adminWithdrawals)[number] & { isCurrentUser: boolean }> = [];
+    for (const w of state.withdrawalRequests) {
+      if (w.id === 'wd-seed-1') continue;
+      const owner = resolveOwnerUsername(w);
+      const entry = {
+        ...w,
+        username: owner.username,
+        isCurrentUser: owner.isCurrentUser,
+      };
+      byId.set(w.id, entry);
+      list.push(entry);
+    }
+    for (const w of state.adminWithdrawals) {
+      if (['awd-201', 'awd-202'].includes(w.id) || byId.has(w.id)) continue;
+      const owner = resolveOwnerUsername(w);
+      const entry = {
+        ...w,
+        username: owner.username,
+        isCurrentUser: owner.isCurrentUser,
+      };
+      byId.set(w.id, entry);
+      list.push(entry);
+    }
+    return list;
+  }, [state.adminUsers, state.adminWithdrawals, state.withdrawalRequests, state.profile.phone, state.profile.username]);
 
   const items = mode === 'deposits' ? deposits.list : withdrawals;
 

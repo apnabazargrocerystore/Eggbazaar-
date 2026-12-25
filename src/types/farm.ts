@@ -44,6 +44,7 @@ export interface DepositRequest {
 
 export interface WithdrawalRequest {
   id: string;
+  username?: string;
   amount: number;
   fee?: number;
   netAmount?: number;

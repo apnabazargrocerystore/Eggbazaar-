@@ -50,7 +50,8 @@ export function TeamRewardsScreen({ onNavigate }: TeamRewardsScreenProps) {
           username: u.username,
           hens: u.hens,
           joined: u.joinedDate,
-          active: u.hens > 0,
+          active: (u.totalDeposits ?? 0) > 0 || u.hens > 0,
+          rewarded: Boolean(u.referralBonusAwardedToReferrer),
         }))
     : [];
 
@@ -60,9 +61,15 @@ export function TeamRewardsScreen({ onNavigate }: TeamRewardsScreenProps) {
   const activeRefsCount = isAuthenticated
     ? Math.max(state.referrals.activeReferrals, realTeamMembers.filter((m) => m.active).length)
     : 0;
-  const alreadyClaimedEggs = isAuthenticated ? (state.referrals.claimedEggsCount ?? 0) : 0;
-  const eligibleEggs = totalRefs * eggsPerReferral;
-  const claimableEggs = Math.max(0, eligibleEggs - alreadyClaimedEggs);
+  const rewardedDepositedRefs = isAuthenticated
+    ? realTeamMembers.filter((m) => m.rewarded).length
+    : 0;
+  const unrewardedDepositedRefs = isAuthenticated
+    ? realTeamMembers.filter((m) => m.active && !m.rewarded).length
+    : 0;
+  const alreadyClaimedEggs = rewardedDepositedRefs * eggsPerReferral;
+  const claimableEggs = unrewardedDepositedRefs * eggsPerReferral;
+  const eligibleEggs = alreadyClaimedEggs + claimableEggs;
 
   const farmiUnlocked = totalRefs >= refsForFarmiHen;
   const farmiClaimed = Boolean(state.referrals.farmiHenClaimed);
@@ -200,7 +207,7 @@ export function TeamRewardsScreen({ onNavigate }: TeamRewardsScreenProps) {
                 Free Eggs Reward
               </h3>
               <p className="text-xs font-bold text-on-surface-variant">
-                1 Referral = {eggsPerReferral} Free {eggsPerReferral === 1 ? 'Egg' : 'Eggs'}
+                1 New Deposited User = {eggsPerReferral} Free {eggsPerReferral === 1 ? 'Egg' : 'Eggs'} (One-time)
               </p>
             </div>
 

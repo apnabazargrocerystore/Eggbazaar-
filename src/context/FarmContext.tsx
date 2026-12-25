@@ -30,6 +30,7 @@ import type {
   AdminLiveAlert,
   AdminRole,
   AdminSettings,
+  AdminWithdrawalItem,
   AnnouncementItem,
   AuditLogEntry,
   AuthStage,
@@ -950,6 +951,14 @@ function reconcileDepositAndReferralBonusEggs(st: FarmState): {
       lastClaimAt: nextReferrals.lastClaimAt || ts,
     };
   }
+  // Never let Owner's availableBonusEggs exceed lifetime referralRewardsEggs (fixes stale duplicate bonus egg)
+  if ((nextReferrals.availableBonusEggs ?? 0) > (nextReferrals.referralRewardsEggs ?? 0)) {
+    changed = true;
+    nextReferrals = {
+      ...nextReferrals,
+      availableBonusEggs: Math.max(0, nextReferrals.referralRewardsEggs ?? 0),
+    };
+  }
 
   if (!changed) return { state: st, changed: false };
   return {
@@ -1282,6 +1291,161 @@ function mergeAdminDepositLists(
         ...item,
         status: dec.status,
         reviewedAt: dec.reviewedAt,
+        rejectReason: dec.rejectReason ?? item.rejectReason,
+      };
+    }
+    return item;
+  });
+}
+
+function resolveWithdrawalOwner(
+  w: { username?: string; accountNumber?: string; accountTitle?: string },
+  users: AdminDirectoryUser[],
+  fallbackProfile: { username: string; displayName: string; phone?: string }
+): { username: string; isOwner: boolean; user?: AdminDirectoryUser } {
+  const ownerKey = OWNER_ADMIN_ACCOUNT.username.toLowerCase();
+  const explicit = (w.username ?? '').trim().toLowerCase();
+  if (explicit) {
+    const hit = users.find((u) => u.username.trim().toLowerCase() === explicit);
+    if (hit) return { username: hit.username, isOwner: false, user: hit };
+    if (explicit === ownerKey) {
+      return { username: OWNER_ADMIN_ACCOUNT.username, isOwner: true };
+    }
+    return { username: w.username!, isOwner: false };
+  }
+  const phone11 = normalizePkPhone11(w.accountNumber);
+  if (phone11) {
+    const hit = users.find((u) => normalizePkPhone11(u.phone) === phone11);
+    if (hit) return { username: hit.username, isOwner: false, user: hit };
+    if (normalizePkPhone11(fallbackProfile.phone) === phone11) {
+      return { username: OWNER_ADMIN_ACCOUNT.username, isOwner: isOwnerUsername(fallbackProfile.username) };
+    }
+  }
+  const titleLow = (w.accountTitle ?? '').trim().toLowerCase();
+  if (titleLow) {
+    const hit = users.find((u) => (u.displayName ?? '').trim().toLowerCase() === titleLow);
+    if (hit) return { username: hit.username, isOwner: false, user: hit };
+  }
+  return {
+    username: fallbackProfile.username || OWNER_ADMIN_ACCOUNT.username,
+    isOwner: isOwnerUsername(fallbackProfile.username || OWNER_ADMIN_ACCOUNT.username),
+  };
+}
+
+function mergeWithdrawalLists(
+  primary: WithdrawalRequest[],
+  secondary: WithdrawalRequest[],
+  decisions: Map<
+    string,
+    {
+      status: 'Approved' | 'Rejected';
+      reviewedAt: string;
+      payoutRef?: string;
+      rejectReason?: string;
+      username?: string;
+    }
+  >
+): WithdrawalRequest[] {
+  const byId = new Map<string, WithdrawalRequest>();
+  const order: string[] = [];
+
+  const upsert = (item: WithdrawalRequest) => {
+    if (!item?.id) return;
+    const prev = byId.get(item.id);
+    if (!prev) {
+      byId.set(item.id, item);
+      order.push(item.id);
+      return;
+    }
+    const prevDecided = prev.status !== 'Pending';
+    const nextDecided = item.status !== 'Pending';
+    const username = prev.username || item.username;
+    if (prevDecided && !nextDecided) {
+      byId.set(item.id, {
+        ...item,
+        username,
+        status: prev.status,
+        payoutRef: prev.payoutRef ?? item.payoutRef,
+        reviewedAt: prev.reviewedAt ?? item.reviewedAt,
+        rejectReason: prev.rejectReason ?? item.rejectReason,
+      });
+    } else {
+      byId.set(item.id, { ...prev, ...item, username });
+    }
+  };
+
+  primary.forEach(upsert);
+  secondary.forEach(upsert);
+
+  return order.map((id) => {
+    const item = byId.get(id)!;
+    const dec = decisions.get(id);
+    if (dec && item.status === 'Pending') {
+      return {
+        ...item,
+        status: dec.status,
+        reviewedAt: dec.reviewedAt,
+        payoutRef: dec.payoutRef ?? item.payoutRef,
+        rejectReason: dec.rejectReason ?? item.rejectReason,
+        username: dec.username ?? item.username,
+      };
+    }
+    return item;
+  });
+}
+
+function mergeAdminWithdrawalLists(
+  primary: AdminWithdrawalItem[],
+  secondary: AdminWithdrawalItem[],
+  decisions: Map<
+    string,
+    {
+      status: 'Approved' | 'Rejected';
+      reviewedAt: string;
+      payoutRef?: string;
+      rejectReason?: string;
+      username?: string;
+    }
+  >
+): AdminWithdrawalItem[] {
+  const byId = new Map<string, AdminWithdrawalItem>();
+  const order: string[] = [];
+
+  const upsert = (item: AdminWithdrawalItem) => {
+    if (!item?.id) return;
+    const prev = byId.get(item.id);
+    if (!prev) {
+      byId.set(item.id, item);
+      order.push(item.id);
+      return;
+    }
+    const prevDecided = prev.status !== 'Pending';
+    const nextDecided = item.status !== 'Pending';
+    if (prevDecided && !nextDecided) {
+      byId.set(item.id, {
+        ...item,
+        status: prev.status,
+        payoutRef: prev.payoutRef ?? item.payoutRef,
+        reviewedAt: prev.reviewedAt ?? item.reviewedAt,
+        rejectReason: prev.rejectReason ?? item.rejectReason,
+      });
+    } else {
+      byId.set(item.id, { ...prev, ...item });
+    }
+  };
+
+  primary.forEach(upsert);
+  secondary.forEach(upsert);
+
+  return order.map((id) => {
+    const item = byId.get(id)!;
+    const dec = decisions.get(id);
+    if (dec && item.status === 'Pending') {
+      return {
+        ...item,
+        status: dec.status,
+        reviewedAt: dec.reviewedAt,
+        payoutRef: dec.payoutRef ?? item.payoutRef,
         rejectReason: dec.rejectReason ?? item.rejectReason,
       };
     }
@@ -1866,6 +2030,7 @@ export function FarmProvider({ children }: { children: React.ReactNode }) {
   const pendingLocalUsersRef = useRef<AdminDirectoryUser[]>([]);
   const pendingLocalAlertsRef = useRef<AdminLiveAlert[]>([]);
   const pendingLocalDepositsRef = useRef<DepositRequest[]>([]);
+  const pendingLocalWithdrawalsRef = useRef<WithdrawalRequest[]>([]);
   const pendingLocalPlansRef = useRef<HenPlan[]>([]);
   const pendingLocalTransactionsRef = useRef<FarmTransaction[]>([]);
   const pendingDepositDecisionsRef = useRef<
@@ -1874,6 +2039,18 @@ export function FarmProvider({ children }: { children: React.ReactNode }) {
       {
         status: 'Approved' | 'Rejected';
         reviewedAt: string;
+        rejectReason?: string;
+        username?: string;
+      }
+    >
+  >(new Map());
+  const pendingWithdrawalDecisionsRef = useRef<
+    Map<
+      string,
+      {
+        status: 'Approved' | 'Rejected';
+        reviewedAt: string;
+        payoutRef?: string;
         rejectReason?: string;
         username?: string;
       }
@@ -2201,6 +2378,144 @@ export function FarmProvider({ children }: { children: React.ReactNode }) {
     []
   );
 
+  const persistEggSaleToCloud = useCallback(
+    async (args: {
+      sellerUsername: string;
+      breed: HenBreed;
+      quantity: number;
+      payout: number;
+      isWallet: boolean;
+      txEntry: FarmTransaction;
+      notifEntry: FarmNotification;
+      withdrawalReq?: WithdrawalRequest;
+      alertEntry?: AdminLiveAlert;
+    }) => {
+      const stateDocRef = doc(db, 'app_state', 'global');
+      const { sellerUsername, breed, quantity, payout, isWallet, txEntry, notifEntry, withdrawalReq, alertEntry } = args;
+      const isDesi = breed === 'desi';
+      const sellerKey = sellerUsername.trim().toLowerCase();
+      const now = Date.now();
+
+      const applyToRemote = (rawPayload: FarmState): FarmState | null => {
+        const cleanRemote = sanitizeFarmState(rawPayload);
+        if ((cleanRemote.transactions ?? []).some((t) => t.id === txEntry.id)) {
+          return null;
+        }
+        let toDeduct = quantity;
+        const updatedPlans = cleanRemote.plans.map((p) => {
+          if (!isPlanOwnedBy(p, sellerUsername)) return p;
+          if (toDeduct <= 0 || p.availableToSell <= 0) return p;
+          if ((p.breed ?? 'farmi') !== breed) return p;
+          const take = Math.min(p.availableToSell, toDeduct);
+          toDeduct -= take;
+          return { ...p, availableToSell: p.availableToSell - take };
+        });
+
+        let nextReferrals = cleanRemote.referrals;
+        let nextUsers = cleanRemote.adminUsers;
+        let nextRootWallet = cleanRemote.walletBalance;
+
+        if (!isDesi && toDeduct > 0) {
+          if (isOwnerUsername(sellerKey)) {
+            nextReferrals = {
+              ...nextReferrals,
+              availableBonusEggs: Math.max(0, (nextReferrals.availableBonusEggs ?? 0) - toDeduct),
+            };
+          } else {
+            nextUsers = nextUsers.map((u) =>
+              u.username.trim().toLowerCase() === sellerKey
+                ? {
+                    ...u,
+                    bonusEggs: Math.max(0, (u.bonusEggs ?? 0) - toDeduct),
+                    walletUpdatedAt: now,
+                  }
+                : u
+            );
+          }
+        }
+
+        if (isWallet) {
+          if (isOwnerUsername(sellerKey)) {
+            nextRootWallet = (nextRootWallet ?? 0) + payout;
+          } else {
+            nextUsers = nextUsers.map((u) =>
+              u.username.trim().toLowerCase() === sellerKey
+                ? {
+                    ...u,
+                    walletBalance: (u.walletBalance ?? 0) + payout,
+                    walletUpdatedAt: now,
+                  }
+                : u
+            );
+          }
+        }
+
+        const mergedTxs = mergeTransactions(
+          [txEntry, ...pendingLocalTransactionsRef.current],
+          cleanRemote.transactions
+        );
+        const existingNotifs = Array.isArray(cleanRemote.notifications) ? cleanRemote.notifications : [];
+        const mergedNotifs = existingNotifs.some((n) => n.id === notifEntry.id)
+          ? existingNotifs
+          : [notifEntry, ...existingNotifs];
+        const nextWds =
+          withdrawalReq && !cleanRemote.withdrawalRequests.some((w) => w.id === withdrawalReq.id)
+            ? [withdrawalReq, ...cleanRemote.withdrawalRequests]
+            : cleanRemote.withdrawalRequests;
+        const existingAlerts = Array.isArray(cleanRemote.adminLiveAlerts) ? cleanRemote.adminLiveAlerts : [];
+        const nextAlerts =
+          alertEntry && !existingAlerts.some((a) => a.id === alertEntry.id)
+            ? [alertEntry, ...existingAlerts].slice(0, 50)
+            : existingAlerts;
+
+        return stripUndefinedDeep({
+          ...cleanRemote,
+          walletBalance: nextRootWallet,
+          referrals: nextReferrals,
+          adminUsers: nextUsers,
+          eggsSold: (cleanRemote.eggsSold ?? 0) + quantity,
+          plans: updatedPlans,
+          withdrawalRequests: nextWds,
+          transactions: mergedTxs,
+          notifications: mergedNotifs,
+          adminLiveAlerts: nextAlerts,
+        });
+      };
+
+      try {
+        try {
+          await runTransaction(db, async (tx) => {
+            const snap = await tx.get(stateDocRef);
+            if (!snap.exists()) return;
+            const rawPayload = (snap.data() as { payload?: FarmState })?.payload;
+            if (!rawPayload || !Array.isArray(rawPayload.plans)) return;
+            const nextPayload = applyToRemote(rawPayload);
+            if (!nextPayload) return;
+            const { coopSecondsRemaining: _skip, ...fpObj } = nextPayload;
+            lastCloudStateFingerprintRef.current = JSON.stringify(fpObj);
+            tx.set(stateDocRef, { payload: nextPayload, updatedAt: Date.now() }, { merge: true });
+          });
+        } catch {
+          const snap = await getDoc(stateDocRef);
+          if (!snap.exists()) return;
+          const rawPayload = (snap.data() as { payload?: FarmState })?.payload;
+          if (!rawPayload || !Array.isArray(rawPayload.plans)) return;
+          const nextPayload = applyToRemote(rawPayload);
+          if (!nextPayload) return;
+          const { coopSecondsRemaining: _skip, ...fpObj } = nextPayload;
+          lastCloudStateFingerprintRef.current = JSON.stringify(fpObj);
+          await setDoc(stateDocRef, { payload: nextPayload, updatedAt: Date.now() }, { merge: true });
+        }
+        pendingLocalTransactionsRef.current = pendingLocalTransactionsRef.current.filter(
+          (t) => t.id !== txEntry.id
+        );
+      } catch (error) {
+        logFirestoreSyncError(error, OperationType.WRITE, 'app_state/global');
+      }
+    },
+    []
+  );
+
   const persistDepositDecisionToCloud = useCallback(
     async (
       id: string,
@@ -2449,6 +2764,303 @@ export function FarmProvider({ children }: { children: React.ReactNode }) {
     []
   );
 
+  const persistNewWithdrawalToCloud = useCallback(
+    async (
+      newReq: WithdrawalRequest,
+      wdAlert: AdminLiveAlert,
+      txEntry: FarmTransaction,
+      notifEntry: FarmNotification,
+      requesterUsername: string,
+      deductAmount: number
+    ) => {
+      const stateDocRef = doc(db, 'app_state', 'global');
+      const reqKey = requesterUsername.trim().toLowerCase();
+      const now = Date.now();
+
+      const applyToRemote = (rawPayload: FarmState): FarmState => {
+        const cleanRemote = sanitizeFarmState(rawPayload);
+        const alreadyExists = (cleanRemote.withdrawalRequests ?? []).some((w) => w.id === newReq.id);
+        const mergedWithdrawals = mergeWithdrawalLists(
+          alreadyExists ? cleanRemote.withdrawalRequests : [newReq, ...cleanRemote.withdrawalRequests],
+          pendingLocalWithdrawalsRef.current,
+          pendingWithdrawalDecisionsRef.current
+        );
+        const existingAlerts = Array.isArray(cleanRemote.adminLiveAlerts) ? cleanRemote.adminLiveAlerts : [];
+        const mergedAlerts = existingAlerts.some((a) => a.id === wdAlert.id)
+          ? existingAlerts
+          : [wdAlert, ...existingAlerts].slice(0, 50);
+        const mergedTxs = mergeTransactions(
+          [txEntry, ...pendingLocalTransactionsRef.current],
+          cleanRemote.transactions
+        );
+        const existingNotifs = Array.isArray(cleanRemote.notifications) ? cleanRemote.notifications : [];
+        const mergedNotifs = existingNotifs.some((n) => n.id === notifEntry.id)
+          ? existingNotifs
+          : [notifEntry, ...existingNotifs];
+
+        let nextRootWallet = cleanRemote.walletBalance;
+        let nextUsers = cleanRemote.adminUsers;
+        if (!alreadyExists && deductAmount > 0) {
+          if (isOwnerUsername(reqKey)) {
+            nextRootWallet = Math.max(0, (cleanRemote.walletBalance ?? 0) - deductAmount);
+          } else {
+            const allUsers = mergeAdminUsers(
+              cleanRemote.adminUsers,
+              pendingLocalUsersRef.current,
+              accountsRef.current
+            );
+            nextUsers = allUsers.map((u) =>
+              u.username.trim().toLowerCase() === reqKey
+                ? {
+                    ...u,
+                    walletBalance: Math.max(0, (u.walletBalance ?? 0) - deductAmount),
+                    walletUpdatedAt: now,
+                  }
+                : u
+            );
+          }
+        }
+
+        return stripUndefinedDeep({
+          ...cleanRemote,
+          walletBalance: nextRootWallet,
+          adminUsers: nextUsers,
+          withdrawalRequests: mergedWithdrawals,
+          adminLiveAlerts: mergedAlerts,
+          transactions: mergedTxs,
+          notifications: mergedNotifs,
+        });
+      };
+
+      try {
+        try {
+          await runTransaction(db, async (tx) => {
+            const snap = await tx.get(stateDocRef);
+            if (!snap.exists()) return;
+            const rawPayload = (snap.data() as { payload?: FarmState })?.payload;
+            if (!rawPayload || !Array.isArray(rawPayload.plans)) return;
+            const nextPayload = applyToRemote(rawPayload);
+            const { coopSecondsRemaining: _skip, ...fpObj } = nextPayload;
+            lastCloudStateFingerprintRef.current = JSON.stringify(fpObj);
+            tx.set(stateDocRef, { payload: nextPayload, updatedAt: Date.now() }, { merge: true });
+          });
+        } catch {
+          const snap = await getDoc(stateDocRef);
+          if (!snap.exists()) return;
+          const rawPayload = (snap.data() as { payload?: FarmState })?.payload;
+          if (!rawPayload || !Array.isArray(rawPayload.plans)) return;
+          const nextPayload = applyToRemote(rawPayload);
+          const { coopSecondsRemaining: _skip, ...fpObj } = nextPayload;
+          lastCloudStateFingerprintRef.current = JSON.stringify(fpObj);
+          await setDoc(stateDocRef, { payload: nextPayload, updatedAt: Date.now() }, { merge: true });
+        }
+        pendingLocalWithdrawalsRef.current = pendingLocalWithdrawalsRef.current.filter(
+          (w) => w.id !== newReq.id
+        );
+        pendingLocalTransactionsRef.current = pendingLocalTransactionsRef.current.filter(
+          (t) => t.id !== txEntry.id
+        );
+        pendingLocalAlertsRef.current = pendingLocalAlertsRef.current.filter(
+          (a) => a.id !== wdAlert.id
+        );
+      } catch (error) {
+        logFirestoreSyncError(error, OperationType.WRITE, 'app_state/global');
+      }
+    },
+    []
+  );
+
+  const persistWithdrawalDecisionToCloud = useCallback(
+    async (
+      id: string,
+      status: 'Approved' | 'Rejected',
+      opts: {
+        payoutRef?: string;
+        reason?: string;
+        reviewedAt: string;
+        adminEmail: string;
+        auditLog?: AuditLogEntry;
+      }
+    ): Promise<{ ok: boolean; error?: string; username?: string; amount?: number }> => {
+      const stateDocRef = doc(db, 'app_state', 'global');
+      let resolvedUsername = '';
+      let resolvedAmount = 0;
+
+      const applyDecision = (rawPayload: FarmState): FarmState | null => {
+        const cleanRemote = sanitizeFarmState(rawPayload);
+        const allKnownUsers = mergeAdminUsers(
+          cleanRemote.adminUsers,
+          pendingLocalUsersRef.current,
+          accountsRef.current
+        );
+        const wdTarget = cleanRemote.withdrawalRequests.find((w) => w.id === id);
+        const adminTarget = cleanRemote.adminWithdrawals.find((w) => w.id === id);
+        const target = wdTarget ?? adminTarget;
+        if (!target) return null;
+
+        resolvedAmount = target.amount;
+        const owner = resolveWithdrawalOwner(
+          {
+            username: target.username || adminTarget?.username,
+            accountNumber: target.accountNumber,
+            accountTitle: target.accountTitle,
+          },
+          allKnownUsers,
+          cleanRemote.profile
+        );
+        resolvedUsername = owner.username;
+        if (target.status !== 'Pending') {
+          return null;
+        }
+
+        const nowMs = Date.now();
+        const shouldRefund = status === 'Rejected' && target.source !== 'egg-sale';
+        let nextRootWallet = cleanRemote.walletBalance;
+        let nextRootWithdrawn = cleanRemote.totalWithdrawn;
+        let nextUsers = allKnownUsers;
+
+        if (status === 'Approved') {
+          if (owner.isOwner) {
+            nextRootWithdrawn = (nextRootWithdrawn ?? 0) + target.amount;
+          } else {
+            nextUsers = allKnownUsers.map((u) =>
+              u.username.trim().toLowerCase() === owner.username.trim().toLowerCase()
+                ? {
+                    ...u,
+                    totalWithdrawn: (u.totalWithdrawn ?? 0) + target.amount,
+                    walletUpdatedAt: nowMs,
+                  }
+                : u
+            );
+          }
+        } else if (shouldRefund) {
+          if (owner.isOwner) {
+            nextRootWallet = (nextRootWallet ?? 0) + target.amount;
+          } else {
+            nextUsers = allKnownUsers.map((u) =>
+              u.username.trim().toLowerCase() === owner.username.trim().toLowerCase()
+                ? {
+                    ...u,
+                    walletBalance: (u.walletBalance ?? 0) + target.amount,
+                    walletUpdatedAt: nowMs,
+                  }
+                : u
+            );
+          }
+        }
+
+        const nextWds = cleanRemote.withdrawalRequests.map((w) =>
+          w.id === id
+            ? {
+                ...w,
+                status,
+                reviewedAt: opts.reviewedAt,
+                payoutRef: status === 'Approved' ? opts.payoutRef ?? w.payoutRef : w.payoutRef,
+                rejectReason: status === 'Rejected' ? opts.reason ?? w.rejectReason : w.rejectReason,
+                username: owner.username,
+              }
+            : w
+        );
+        const nextAdminWds = cleanRemote.adminWithdrawals.map((w) =>
+          w.id === id
+            ? {
+                ...w,
+                status,
+                reviewedAt: opts.reviewedAt,
+                payoutRef: status === 'Approved' ? opts.payoutRef ?? w.payoutRef : w.payoutRef,
+                rejectReason: status === 'Rejected' ? opts.reason ?? w.rejectReason : w.rejectReason,
+              }
+            : w
+        );
+        const nextTxs = cleanRemote.transactions.map((tx) => {
+          if (tx.id !== `tx-${id}`) return tx;
+          return status === 'Approved'
+            ? {
+                ...tx,
+                title: `Withdrawal Paid (${target.providerLabel})`,
+                detail: `Sent to ${target.accountTitle} · ${target.accountNumber}${opts.payoutRef ? ` · Ref: ${opts.payoutRef}` : ''}`,
+                method: target.providerLabel,
+              }
+            : {
+                ...tx,
+                title: `Withdrawal Rejected (${target.providerLabel})`,
+                detail: `${shouldRefund ? 'Refunded to wallet · ' : ''}Reason: ${opts.reason || 'Rejected by admin'}`,
+                method: shouldRefund ? 'Refunded' : 'Rejected',
+              };
+        });
+        const notifEntry: FarmNotification = {
+          id: `notif-wd-${status.toLowerCase()}-${id}`,
+          title:
+            status === 'Approved'
+              ? 'Withdrawal Paid!'
+              : `Withdrawal Rejected (${formatRupees(target.amount)})`,
+          body:
+            status === 'Approved'
+              ? `${formatRupees(target.amount)} sent to ${target.providerLabel} (${target.accountNumber})${opts.payoutRef ? ` · Ref: ${opts.payoutRef}` : ''}.`
+              : `Reason: ${opts.reason || 'Rejected by admin'}. ${shouldRefund ? 'Refunded to wallet.' : 'Please contact support.'}`,
+          time: 'Just now',
+          read: false,
+          targetScreen: 'withdraw',
+        };
+        const nextNotifs = cleanRemote.notifications.some((n) => n.id === notifEntry.id)
+          ? cleanRemote.notifications
+          : [notifEntry, ...cleanRemote.notifications];
+        const nextAuditLogs = opts.auditLog
+          ? [opts.auditLog, ...(cleanRemote.auditLogs ?? [])]
+          : cleanRemote.auditLogs;
+
+        return stripUndefinedDeep({
+          ...cleanRemote,
+          walletBalance: nextRootWallet,
+          totalWithdrawn: nextRootWithdrawn,
+          adminUsers: nextUsers,
+          withdrawalRequests: nextWds,
+          adminWithdrawals: nextAdminWds,
+          transactions: nextTxs,
+          notifications: nextNotifs,
+          auditLogs: nextAuditLogs,
+        });
+      };
+
+      try {
+        try {
+          await runTransaction(db, async (tx) => {
+            const snap = await tx.get(stateDocRef);
+            if (!snap.exists()) return;
+            const rawPayload = (snap.data() as { payload?: FarmState })?.payload;
+            if (!rawPayload || !Array.isArray(rawPayload.plans)) return;
+            const nextPayload = applyDecision(rawPayload);
+            if (!nextPayload) return;
+            const { coopSecondsRemaining: _skip, ...fpObj } = nextPayload;
+            lastCloudStateFingerprintRef.current = JSON.stringify(fpObj);
+            tx.set(stateDocRef, { payload: nextPayload, updatedAt: Date.now() }, { merge: true });
+          });
+        } catch {
+          const snap = await getDoc(stateDocRef);
+          if (!snap.exists()) throw new Error('Cloud state missing.');
+          const rawPayload = (snap.data() as { payload?: FarmState })?.payload;
+          if (!rawPayload || !Array.isArray(rawPayload.plans)) {
+            throw new Error('Cloud state is invalid.');
+          }
+          const nextPayload = applyDecision(rawPayload);
+          if (nextPayload) {
+            const { coopSecondsRemaining: _skip, ...fpObj } = nextPayload;
+            lastCloudStateFingerprintRef.current = JSON.stringify(fpObj);
+            await setDoc(stateDocRef, { payload: nextPayload, updatedAt: Date.now() }, { merge: true });
+          }
+        }
+        pendingWithdrawalDecisionsRef.current.delete(id);
+        return { ok: true, username: resolvedUsername, amount: resolvedAmount };
+      } catch (error) {
+        pendingWithdrawalDecisionsRef.current.delete(id);
+        const msg = error instanceof Error ? error.message : String(error);
+        logFirestoreSyncError(error, OperationType.WRITE, 'app_state/global');
+        return { ok: false, error: msg };
+      }
+    },
+    []
+  );
+
   const refreshCloudData = useCallback(async (): Promise<{ users: number; error?: string }> => {
     try {
       const accountsDocRef = doc(db, 'accounts', 'registry');
@@ -2518,6 +3130,15 @@ export function FarmProvider({ children }: { children: React.ReactNode }) {
           pendingLocalDepositsRef.current = pendingLocalDepositsRef.current.filter(
             (ld) => !cleanNext.depositRequests.some((d) => d.id === ld.id)
           );
+          [...cleanNext.withdrawalRequests, ...cleanNext.adminWithdrawals].forEach((w) => {
+            const dec = pendingWithdrawalDecisionsRef.current.get(w.id);
+            if (dec && w.status === dec.status) {
+              pendingWithdrawalDecisionsRef.current.delete(w.id);
+            }
+          });
+          pendingLocalWithdrawalsRef.current = pendingLocalWithdrawalsRef.current.filter(
+            (lw) => !cleanNext.withdrawalRequests.some((w) => w.id === lw.id)
+          );
           pendingLocalPlansRef.current = pendingLocalPlansRef.current.filter(
             (lp) => !cleanNext.plans.some((p) => p.id === lp.id)
           );
@@ -2554,6 +3175,16 @@ export function FarmProvider({ children }: { children: React.ReactNode }) {
               prev.adminDeposits,
               pendingDepositDecisionsRef.current
             );
+            const finalWithdrawals = mergeWithdrawalLists(
+              cleanNext.withdrawalRequests,
+              pendingLocalWithdrawalsRef.current,
+              pendingWithdrawalDecisionsRef.current
+            );
+            const finalAdminWithdrawals = mergeAdminWithdrawalLists(
+              cleanNext.adminWithdrawals,
+              prev.adminWithdrawals,
+              pendingWithdrawalDecisionsRef.current
+            );
             const finalPlans = mergeHenPlans(
               mergeHenPlans(pendingLocalPlansRef.current, cleanNext.plans),
               prev.plans
@@ -2575,6 +3206,8 @@ export function FarmProvider({ children }: { children: React.ReactNode }) {
               transactions: finalTxs,
               depositRequests: finalDeposits,
               adminDeposits: finalAdminDeposits,
+              withdrawalRequests: finalWithdrawals,
+              adminWithdrawals: finalAdminWithdrawals,
               profile: activeAcc
                 ? {
                     ...cleanNext.profile,
@@ -2668,6 +3301,15 @@ export function FarmProvider({ children }: { children: React.ReactNode }) {
         pendingLocalDepositsRef.current = pendingLocalDepositsRef.current.filter(
           (ld) => !cleanNext.depositRequests.some((d) => d.id === ld.id)
         );
+        [...cleanNext.withdrawalRequests, ...cleanNext.adminWithdrawals].forEach((w) => {
+          const dec = pendingWithdrawalDecisionsRef.current.get(w.id);
+          if (dec && w.status === dec.status) {
+            pendingWithdrawalDecisionsRef.current.delete(w.id);
+          }
+        });
+        pendingLocalWithdrawalsRef.current = pendingLocalWithdrawalsRef.current.filter(
+          (lw) => !cleanNext.withdrawalRequests.some((w) => w.id === lw.id)
+        );
         pendingLocalPlansRef.current = pendingLocalPlansRef.current.filter(
           (lp) => !cleanNext.plans.some((p) => p.id === lp.id)
         );
@@ -2677,6 +3319,8 @@ export function FarmProvider({ children }: { children: React.ReactNode }) {
         const hasPendingDepositWork =
           pendingLocalDepositsRef.current.length > 0 ||
           pendingDepositDecisionsRef.current.size > 0 ||
+          pendingLocalWithdrawalsRef.current.length > 0 ||
+          pendingWithdrawalDecisionsRef.current.size > 0 ||
           pendingLocalPlansRef.current.length > 0 ||
           pendingLocalTransactionsRef.current.length > 0;
 
@@ -2743,6 +3387,16 @@ export function FarmProvider({ children }: { children: React.ReactNode }) {
             prev.adminDeposits,
             pendingDepositDecisionsRef.current
           );
+          const mergedWithdrawals = mergeWithdrawalLists(
+            cleanNext.withdrawalRequests,
+            pendingLocalWithdrawalsRef.current,
+            pendingWithdrawalDecisionsRef.current
+          );
+          const mergedAdminWithdrawals = mergeAdminWithdrawalLists(
+            cleanNext.adminWithdrawals,
+            prev.adminWithdrawals,
+            pendingWithdrawalDecisionsRef.current
+          );
           const mergedPlans = mergeHenPlans(
             mergeHenPlans(pendingLocalPlansRef.current, cleanNext.plans),
             prev.plans
@@ -2793,6 +3447,8 @@ export function FarmProvider({ children }: { children: React.ReactNode }) {
             transactions: mergedTxs,
             depositRequests: mergedDeposits,
             adminDeposits: mergedAdminDeposits,
+            withdrawalRequests: mergedWithdrawals,
+            adminWithdrawals: mergedAdminWithdrawals,
             profile: keepProfile,
             referrals: keepReferrals,
             adminUsers: mergedUsers,
@@ -3029,6 +3685,24 @@ export function FarmProvider({ children }: { children: React.ReactNode }) {
               ),
               emptyDecisions
             );
+            const emptyWdDecisions = new Map<
+              string,
+              { status: 'Approved' | 'Rejected'; reviewedAt: string; payoutRef?: string; rejectReason?: string; username?: string }
+            >();
+            const mergedWithdrawals = mergeWithdrawalLists(
+              remotePayload?.withdrawalRequests ?? [],
+              [...pendingLocalWithdrawalsRef.current, ...(cleanedLocal.withdrawalRequests ?? [])].filter(
+                (w) => !pendingWithdrawalDecisionsRef.current.has(w.id)
+              ),
+              emptyWdDecisions
+            );
+            const mergedAdminWithdrawals = mergeAdminWithdrawalLists(
+              remotePayload?.adminWithdrawals ?? [],
+              (cleanedLocal.adminWithdrawals ?? []).filter(
+                (w) => !pendingWithdrawalDecisionsRef.current.has(w.id)
+              ),
+              emptyWdDecisions
+            );
             const healedUsers = reconcileApprovedDepositsIntoUsers(
               mergedUsers,
               mergedDeposits,
@@ -3043,29 +3717,7 @@ export function FarmProvider({ children }: { children: React.ReactNode }) {
                 : cleanedLocal.walletBalance;
             const keepReferrals =
               isNonOwnerSession && remotePayload?.referrals
-                ? {
-                    ...remotePayload.referrals,
-                    totalReferrals: Math.max(
-                      remotePayload.referrals.totalReferrals ?? 0,
-                      cleanedLocal.referrals?.totalReferrals ?? 0
-                    ),
-                    activeReferrals: Math.max(
-                      remotePayload.referrals.activeReferrals ?? 0,
-                      cleanedLocal.referrals?.activeReferrals ?? 0
-                    ),
-                    referralRewardsEggs: Math.max(
-                      remotePayload.referrals.referralRewardsEggs ?? 0,
-                      cleanedLocal.referrals?.referralRewardsEggs ?? 0
-                    ),
-                    claimedEggsCount: Math.max(
-                      remotePayload.referrals.claimedEggsCount ?? 0,
-                      cleanedLocal.referrals?.claimedEggsCount ?? 0
-                    ),
-                    availableBonusEggs: Math.max(
-                      remotePayload.referrals.availableBonusEggs ?? 0,
-                      cleanedLocal.referrals?.availableBonusEggs ?? 0
-                    ),
-                  }
+                ? remotePayload.referrals
                 : cleanedLocal.referrals;
             const mergedPlans = mergeHenPlans(
               mergeHenPlans(pendingLocalPlansRef.current, cleanedLocal.plans ?? []),
@@ -3086,6 +3738,8 @@ export function FarmProvider({ children }: { children: React.ReactNode }) {
               transactions: mergedTxs,
               depositRequests: mergedDeposits,
               adminDeposits: mergedAdminDeposits,
+              withdrawalRequests: mergedWithdrawals,
+              adminWithdrawals: mergedAdminWithdrawals,
               adminUsers: healedUsers,
               adminLiveAlerts: mergedAlerts,
             } as FarmState).state;
@@ -3129,6 +3783,24 @@ export function FarmProvider({ children }: { children: React.ReactNode }) {
               ),
               emptyDecisions
             );
+            const emptyWdDecisions = new Map<
+              string,
+              { status: 'Approved' | 'Rejected'; reviewedAt: string; payoutRef?: string; rejectReason?: string; username?: string }
+            >();
+            const mergedWithdrawals = mergeWithdrawalLists(
+              remotePayload?.withdrawalRequests ?? [],
+              [...pendingLocalWithdrawalsRef.current, ...(cleanedLocal.withdrawalRequests ?? [])].filter(
+                (w) => !pendingWithdrawalDecisionsRef.current.has(w.id)
+              ),
+              emptyWdDecisions
+            );
+            const mergedAdminWithdrawals = mergeAdminWithdrawalLists(
+              remotePayload?.adminWithdrawals ?? [],
+              (cleanedLocal.adminWithdrawals ?? []).filter(
+                (w) => !pendingWithdrawalDecisionsRef.current.has(w.id)
+              ),
+              emptyWdDecisions
+            );
             const healedUsers = reconcileApprovedDepositsIntoUsers(
               mergedUsers,
               mergedDeposits,
@@ -3143,29 +3815,7 @@ export function FarmProvider({ children }: { children: React.ReactNode }) {
                 : cleanedLocal.walletBalance;
             const keepReferrals =
               isNonOwnerSession && remotePayload?.referrals
-                ? {
-                    ...remotePayload.referrals,
-                    totalReferrals: Math.max(
-                      remotePayload.referrals.totalReferrals ?? 0,
-                      cleanedLocal.referrals?.totalReferrals ?? 0
-                    ),
-                    activeReferrals: Math.max(
-                      remotePayload.referrals.activeReferrals ?? 0,
-                      cleanedLocal.referrals?.activeReferrals ?? 0
-                    ),
-                    referralRewardsEggs: Math.max(
-                      remotePayload.referrals.referralRewardsEggs ?? 0,
-                      cleanedLocal.referrals?.referralRewardsEggs ?? 0
-                    ),
-                    claimedEggsCount: Math.max(
-                      remotePayload.referrals.claimedEggsCount ?? 0,
-                      cleanedLocal.referrals?.claimedEggsCount ?? 0
-                    ),
-                    availableBonusEggs: Math.max(
-                      remotePayload.referrals.availableBonusEggs ?? 0,
-                      cleanedLocal.referrals?.availableBonusEggs ?? 0
-                    ),
-                  }
+                ? remotePayload.referrals
                 : cleanedLocal.referrals;
             const mergedPlans = mergeHenPlans(
               mergeHenPlans(pendingLocalPlansRef.current, cleanedLocal.plans ?? []),
@@ -3186,6 +3836,8 @@ export function FarmProvider({ children }: { children: React.ReactNode }) {
               transactions: mergedTxs,
               depositRequests: mergedDeposits,
               adminDeposits: mergedAdminDeposits,
+              withdrawalRequests: mergedWithdrawals,
+              adminWithdrawals: mergedAdminWithdrawals,
               adminUsers: healedUsers,
             } as FarmState).state;
             const reconciledPayload = runAutoDailyEggAccrual(
@@ -4520,6 +5172,70 @@ export function FarmProvider({ children }: { children: React.ReactNode }) {
         timestamp,
       };
 
+      const tx: FarmTransaction = {
+        id: isWallet ? `tx-${now}` : `tx-${reqId}`,
+        type: 'sale',
+        title: isWallet
+          ? `Sold ${breedLabel} in Market`
+          : `Sold ${breedLabel} · Payout Pending`,
+        detail: isWallet
+          ? `${cleanQty} ${breedLabel} sold at ${formatRupees(activeEggRate)}/Egg to EggBazaar Wallet`
+          : `${cleanQty} ${breedLabel} to ${selectedAccount.accountTitle} (${destLabel}) · Waiting for admin approval`,
+        amountLabel: `+${formatRupees(payout)}`,
+        positive: true,
+        timestamp,
+        method: isWallet ? 'EggBazaar Wallet' : 'Pending Approval',
+      };
+
+      const notif: FarmNotification = {
+        id: `notif-${now}`,
+        title: isWallet
+          ? `Sold ${cleanQty} ${breedLabel}!`
+          : `${breedLabel} Payout Queued (${formatRupees(payout)})`,
+        body: isWallet
+          ? `${formatRupees(payout)} has been credited instantly to your EggBazaar Wallet.`
+          : `${formatRupees(payout)} to ${selectedAccount.accountTitle} (${destLabel}) will be sent shortly after admin approval.`,
+        time: 'Just now',
+        read: false,
+        targetScreen: isWallet ? 'transactions' : 'withdraw',
+      };
+
+      const withdrawalReq: WithdrawalRequest | undefined = isWallet
+        ? undefined
+        : {
+            id: reqId,
+            username: sessionUsername,
+            amount: payout,
+            provider: selectedAccount.provider,
+            providerLabel: selectedAccount.providerLabel,
+            accountTitle: selectedAccount.accountTitle,
+            accountNumber: selectedAccount.accountNumber,
+            bankName: selectedAccount.bankName,
+            source: 'egg-sale',
+            eggsSold: cleanQty,
+            status: 'Pending',
+            createdAt: timestamp,
+          };
+
+      const alertEntry: AdminLiveAlert | undefined = isWallet
+        ? undefined
+        : {
+            id: `alert-wd-${now}`,
+            kind: 'new_withdrawal' as const,
+            title: 'New Egg-Sale Payout Request',
+            detail: `${state.profile.displayName} (@${sessionUsername}) · ${formatRupees(payout)} to ${selectedAccount.providerLabel}`,
+            amount: payout,
+            username: sessionUsername,
+            targetPage: 'withdrawals' as const,
+            read: false,
+            timestamp,
+          };
+
+      if (withdrawalReq) {
+        pendingLocalWithdrawalsRef.current = [withdrawalReq, ...pendingLocalWithdrawalsRef.current];
+      }
+      pendingLocalTransactionsRef.current = [tx, ...pendingLocalTransactionsRef.current];
+
       setState((prev) => {
         // Deduct eggs FIFO strictly from owned matching breed plans without needing a plan picker
         let toDeduct = cleanQty;
@@ -4532,70 +5248,13 @@ export function FarmProvider({ children }: { children: React.ReactNode }) {
           return { ...p, availableToSell: p.availableToSell - take };
         });
 
-        const tx: FarmTransaction = {
-          id: isWallet ? `tx-${now}` : `tx-${reqId}`,
-          type: 'sale',
-          title: isWallet
-            ? `Sold ${breedLabel} in Market`
-            : `Sold ${breedLabel} · Payout Pending`,
-          detail: isWallet
-            ? `${cleanQty} ${breedLabel} sold at ${formatRupees(activeEggRate)}/Egg to EggBazaar Wallet`
-            : `${cleanQty} ${breedLabel} to ${selectedAccount.accountTitle} (${destLabel}) · Waiting for admin approval`,
-          amountLabel: `+${formatRupees(payout)}`,
-          positive: true,
-          timestamp,
-          method: isWallet ? 'EggBazaar Wallet' : 'Pending Approval',
-        };
+        const nextWithdrawalRequests: WithdrawalRequest[] = withdrawalReq
+          ? [withdrawalReq, ...prev.withdrawalRequests]
+          : prev.withdrawalRequests;
 
-        const notif: FarmNotification = {
-          id: `notif-${now}`,
-          title: isWallet
-            ? `Sold ${cleanQty} ${breedLabel}!`
-            : `${breedLabel} Payout Queued (${formatRupees(payout)})`,
-          body: isWallet
-            ? `${formatRupees(payout)} has been credited instantly to your EggBazaar Wallet.`
-            : `${formatRupees(payout)} to ${selectedAccount.accountTitle} (${destLabel}) will be sent shortly after admin approval.`,
-          time: 'Just now',
-          read: false,
-          targetScreen: isWallet ? 'transactions' : 'withdraw',
-        };
-
-        // Queue external egg sale payouts in the live Admin Withdrawals table
-        const nextWithdrawalRequests: WithdrawalRequest[] = isWallet
-          ? prev.withdrawalRequests
-          : [
-              {
-                id: reqId,
-                amount: payout,
-                provider: selectedAccount.provider,
-                providerLabel: selectedAccount.providerLabel,
-                accountTitle: selectedAccount.accountTitle,
-                accountNumber: selectedAccount.accountNumber,
-                bankName: selectedAccount.bankName,
-                source: 'egg-sale',
-                eggsSold: cleanQty,
-                status: 'Pending',
-                createdAt: timestamp,
-              },
-              ...prev.withdrawalRequests,
-            ];
-
-        const nextLiveAlerts: AdminLiveAlert[] = isWallet
-          ? prev.adminLiveAlerts ?? []
-          : [
-              {
-                id: `alert-wd-${now}`,
-                kind: 'new_withdrawal' as const,
-                title: 'New Egg-Sale Payout Request',
-                detail: `${prev.profile.displayName} (@${prev.profile.username}) · ${formatRupees(payout)} to ${selectedAccount.providerLabel}`,
-                amount: payout,
-                username: prev.profile.username,
-                targetPage: 'withdrawals' as const,
-                read: false,
-                timestamp,
-              },
-              ...(prev.adminLiveAlerts ?? []),
-            ].slice(0, 50);
+        const nextLiveAlerts: AdminLiveAlert[] = alertEntry
+          ? [alertEntry, ...(prev.adminLiveAlerts ?? [])].slice(0, 50)
+          : prev.adminLiveAlerts ?? [];
 
         const bonusPatch =
           !isDesi && toDeduct > 0
@@ -4625,13 +5284,25 @@ export function FarmProvider({ children }: { children: React.ReactNode }) {
         };
       });
 
+      void persistEggSaleToCloud({
+        sellerUsername: sessionUsername,
+        breed,
+        quantity: cleanQty,
+        payout,
+        isWallet,
+        txEntry: tx,
+        notifEntry: notif,
+        withdrawalReq,
+        alertEntry,
+      });
+
       const msg = isWallet
         ? `Sold ${cleanQty} ${breedLabel} for ${formatRupees(payout)} to EggBazaar Wallet!`
         : `Sold ${cleanQty} ${breedLabel}! ${formatRupees(payout)} queued to ${selectedAccount.providerLabel} for admin approval.`;
       showToast(msg, 'success');
       return { ok: true, message: msg, payout, receipt };
     },
-    [openAuthPrompt, sessionUsername, showToast, state]
+    [openAuthPrompt, persistEggSaleToCloud, sessionUsername, showToast, state]
   );
 
   const collectPendingEggs = useCallback(() => {
@@ -4693,13 +5364,17 @@ export function FarmProvider({ children }: { children: React.ReactNode }) {
       const refsForDesi = state.adminSettings.refsForDesiHen ?? 50;
 
       const meLower = sessionUsername.trim().toLowerCase();
-      const realRefCount = state.adminUsers.filter(
+      const isMeOwner = isOwnerUsername(meLower);
+      const myRefs = state.adminUsers.filter(
         (u) => normalizeReferralCode(u.referredBy) === meLower
-      ).length;
-      const totalRefs = Math.max(state.referrals.totalReferrals, realRefCount);
-      const alreadyClaimedEggs = state.referrals.claimedEggsCount ?? 0;
-      const eligibleEggs = totalRefs * eggsPerRef;
-      const claimableEggs = Math.max(0, eligibleEggs - alreadyClaimedEggs);
+      );
+      const unrewardedDepositedRefs = myRefs.filter(
+        (u) => ((u.totalDeposits ?? 0) > 0 || u.hens > 0) && !u.referralBonusAwardedToReferrer
+      );
+      const totalRefs = isMeOwner
+        ? Math.max(state.referrals.totalReferrals, myRefs.length)
+        : myRefs.length;
+      const claimableEggs = unrewardedDepositedRefs.length * eggsPerRef;
       const canClaimFarmi = totalRefs >= refsForFarmi && !state.referrals.farmiHenClaimed;
       const canClaimDesi = totalRefs >= refsForDesi && !state.referrals.desiHenClaimed;
 
@@ -4717,7 +5392,7 @@ export function FarmProvider({ children }: { children: React.ReactNode }) {
                 ? `Need ${Math.max(0, refsForFarmi - totalRefs)} more referrals to unlock Free Farmi Hen.`
                 : kind === 'desi'
                   ? `Need ${Math.max(0, refsForDesi - totalRefs)} more referrals to unlock Free Desi Hen.`
-                  : 'No new referral rewards are ready to claim yet.';
+                  : 'Har naye user ke deposit par 1 free egg sirf ek bar auto-credit hota hai. Abhi koi naya reward pending nahi hai.';
         showToast(msg, 'info');
         return { ok: false, message: msg };
       }
@@ -4737,16 +5412,25 @@ export function FarmProvider({ children }: { children: React.ReactNode }) {
         const liveRefsForFarmi = prev.adminSettings.refsForFarmiHen ?? 30;
         const liveRefsForDesi = prev.adminSettings.refsForDesiHen ?? 50;
         const liveMeLower = sessionUsername.trim().toLowerCase();
-        const liveRefCount = prev.adminUsers.filter(
+        const liveIsOwner = isOwnerUsername(liveMeLower);
+        const liveMyRefs = prev.adminUsers.filter(
           (u) => normalizeReferralCode(u.referredBy) === liveMeLower
-        ).length;
-        const liveTotalRefs = Math.max(prev.referrals.totalReferrals, liveRefCount);
-        const liveClaimedEggs = prev.referrals.claimedEggsCount ?? 0;
+        );
+        const liveUnrewardedIds = new Set(
+          liveMyRefs
+            .filter(
+              (u) =>
+                ((u.totalDeposits ?? 0) > 0 || u.hens > 0) &&
+                !u.referralBonusAwardedToReferrer
+            )
+            .map((u) => u.username.trim().toLowerCase())
+        );
+        const liveTotalRefs = liveIsOwner
+          ? Math.max(prev.referrals.totalReferrals, liveMyRefs.length)
+          : liveMyRefs.length;
 
         const safeEggs =
-          kind === 'all' || kind === 'eggs'
-            ? Math.max(0, liveTotalRefs * liveEggsPerRef - liveClaimedEggs)
-            : 0;
+          kind === 'all' || kind === 'eggs' ? liveUnrewardedIds.size * liveEggsPerRef : 0;
         const safeFarmi =
           (kind === 'all' || kind === 'farmi') &&
           liveTotalRefs >= liveRefsForFarmi &&
@@ -4764,6 +5448,7 @@ export function FarmProvider({ children }: { children: React.ReactNode }) {
             id: `plan-ref-desi-${now}`,
             name: 'DESI HEN (Referral Reward)',
             breed: 'desi',
+            ownerUsername: sessionUsername,
             purchasedDate: todayLabel,
             quantity: 1,
             dailyEggRate: 1,
@@ -4773,6 +5458,7 @@ export function FarmProvider({ children }: { children: React.ReactNode }) {
             remainingDays: 300,
             unitPrice: 0,
             status: 'Active',
+            lastAccrualAt: now,
           });
         }
         if (safeFarmi) {
@@ -4780,6 +5466,7 @@ export function FarmProvider({ children }: { children: React.ReactNode }) {
             id: `plan-ref-farmi-${now}`,
             name: 'FARMI HEN (Referral Reward)',
             breed: 'farmi',
+            ownerUsername: sessionUsername,
             purchasedDate: todayLabel,
             quantity: 1,
             dailyEggRate: 1,
@@ -4789,27 +5476,11 @@ export function FarmProvider({ children }: { children: React.ReactNode }) {
             remainingDays: 300,
             unitPrice: 0,
             status: 'Active',
+            lastAccrualAt: now,
           });
         }
 
-        let updatedPlans = [...newPlans, ...prev.plans];
-        let nextPendingEggs = prev.pendingEggs;
-
-        if (safeEggs > 0) {
-          const farmiIdx = updatedPlans.findIndex(
-            (p) => (p.breed ?? 'farmi') === 'farmi' && p.status === 'Active'
-          );
-          const targetIdx = farmiIdx >= 0 ? farmiIdx : updatedPlans.length > 0 ? 0 : -1;
-          if (targetIdx >= 0) {
-            updatedPlans = updatedPlans.map((plan, idx) =>
-              idx === targetIdx
-                ? { ...plan, availableToSell: plan.availableToSell + safeEggs }
-                : plan
-            );
-          } else {
-            nextPendingEggs += safeEggs;
-          }
-        }
+        const updatedPlans = [...newPlans, ...prev.plans];
 
         const safeParts: string[] = [];
         if (safeEggs > 0) safeParts.push(`${safeEggs} Free ${safeEggs === 1 ? 'Egg' : 'Eggs'}`);
@@ -4821,7 +5492,7 @@ export function FarmProvider({ children }: { children: React.ReactNode }) {
           id: `tx-ref-claim-${now}`,
           type: 'referral',
           title: 'Referral Rewards Claimed',
-          detail: `${label} activated in your account (${liveTotalRefs} referrals completed)`,
+          detail: `${label} activated once per new deposited referral (${liveTotalRefs} referrals)`,
           amountLabel:
             safeFarmi || safeDesi
               ? `+${safeEggs > 0 ? `${safeEggs} Eggs · ` : ''}${safeFarmi && safeDesi ? '2 Hens' : '1 Hen'}`
@@ -4839,29 +5510,50 @@ export function FarmProvider({ children }: { children: React.ReactNode }) {
           targetScreen: safeFarmi || safeDesi ? 'my-farm' : 'sell-eggs',
         };
 
-        const updatedAdminUsers = prev.adminUsers.map((u) =>
-          u.username.toLowerCase() === prev.profile.username.toLowerCase()
-            ? {
-                ...u,
-                hens: u.hens + (safeFarmi ? 1 : 0) + (safeDesi ? 1 : 0),
-                freeEggsClaimed: liveClaimedEggs + safeEggs,
-                lastClaimDate: ts,
-              }
-            : u
-        );
+        const updatedAdminUsers = prev.adminUsers.map((u) => {
+          const uLower = u.username.trim().toLowerCase();
+          let nextUser = u;
+          if (safeEggs > 0 && liveUnrewardedIds.has(uLower)) {
+            nextUser = { ...nextUser, referralBonusAwardedToReferrer: true, walletUpdatedAt: now };
+          }
+          if (uLower === liveMeLower) {
+            nextUser = {
+              ...nextUser,
+              hens: nextUser.hens + (safeFarmi ? 1 : 0) + (safeDesi ? 1 : 0),
+              bonusEggs: !liveIsOwner
+                ? (nextUser.bonusEggs ?? 0) + safeEggs
+                : nextUser.bonusEggs,
+              freeEggsClaimed: !liveIsOwner
+                ? (nextUser.freeEggsClaimed ?? 0) + safeEggs
+                : nextUser.freeEggsClaimed,
+              lastClaimDate: ts,
+              walletUpdatedAt: now,
+            };
+          }
+          return nextUser;
+        });
+
+        const nextReferrals = liveIsOwner
+          ? {
+              ...prev.referrals,
+              referralRewardsEggs: (prev.referrals.referralRewardsEggs ?? 0) + safeEggs,
+              claimedEggsCount: (prev.referrals.claimedEggsCount ?? 0) + safeEggs,
+              availableBonusEggs: (prev.referrals.availableBonusEggs ?? 0) + safeEggs,
+              farmiHenClaimed: prev.referrals.farmiHenClaimed || safeFarmi,
+              desiHenClaimed: prev.referrals.desiHenClaimed || safeDesi,
+              lastClaimAt: ts,
+            }
+          : {
+              ...prev.referrals,
+              farmiHenClaimed: prev.referrals.farmiHenClaimed || safeFarmi,
+              desiHenClaimed: prev.referrals.desiHenClaimed || safeDesi,
+              lastClaimAt: ts,
+            };
 
         return {
           ...prev,
           plans: updatedPlans,
-          pendingEggs: nextPendingEggs,
-          referrals: {
-            ...prev.referrals,
-            referralRewardsEggs: prev.referrals.referralRewardsEggs + safeEggs,
-            claimedEggsCount: liveClaimedEggs + safeEggs,
-            farmiHenClaimed: prev.referrals.farmiHenClaimed || safeFarmi,
-            desiHenClaimed: prev.referrals.desiHenClaimed || safeDesi,
-            lastClaimAt: ts,
-          },
+          referrals: nextReferrals,
           transactions: [tx, ...prev.transactions],
           notifications: [notif, ...prev.notifications],
           adminUsers: updatedAdminUsers,
@@ -5215,6 +5907,7 @@ export function FarmProvider({ children }: { children: React.ReactNode }) {
       const reqId = `wd-${now}`;
       const newReq: WithdrawalRequest = {
         id: reqId,
+        username: sessionUsername,
         amount: cleanAmt,
         fee,
         netAmount,
@@ -5227,6 +5920,42 @@ export function FarmProvider({ children }: { children: React.ReactNode }) {
         status: 'Pending',
         createdAt: ts,
       };
+
+      const wdAlert: AdminLiveAlert = {
+        id: `alert-wd-${now}`,
+        kind: 'new_withdrawal',
+        title: 'New Withdrawal Request',
+        detail: `${state.profile.displayName} (@${sessionUsername}) · ${formatRupees(cleanAmt)} to ${providerLabel} (${accountNumber})`,
+        amount: cleanAmt,
+        username: sessionUsername,
+        targetPage: 'withdrawals',
+        read: false,
+        timestamp: ts,
+      };
+
+      const txEntry: FarmTransaction = {
+        id: `tx-${reqId}`,
+        type: 'withdrawal',
+        title: `Withdrawal Request (${providerLabel})`,
+        detail: `${accountTitle} · ${accountNumber} · Waiting for admin approval`,
+        amountLabel: `-${formatRupees(cleanAmt)}`,
+        positive: false,
+        timestamp: ts,
+        method: 'Pending Approval',
+      };
+
+      const notifEntry: FarmNotification = {
+        id: `notif-${reqId}`,
+        title: 'Withdrawal Request Submitted',
+        body: `${formatRupees(cleanAmt)} to ${providerLabel} (${accountNumber}) is pending admin approval.`,
+        time: 'Just now',
+        read: false,
+        targetScreen: 'withdraw',
+      };
+
+      pendingLocalWithdrawalsRef.current = [newReq, ...pendingLocalWithdrawalsRef.current];
+      pendingLocalTransactionsRef.current = [txEntry, ...pendingLocalTransactionsRef.current];
+      pendingLocalAlertsRef.current = [wdAlert, ...pendingLocalAlertsRef.current].slice(0, 50);
 
       setState((prev) => {
         const alreadySaved = prev.payoutAccounts.some(
@@ -5250,18 +5979,6 @@ export function FarmProvider({ children }: { children: React.ReactNode }) {
               ]
             : prev.payoutAccounts;
 
-        const wdAlert: AdminLiveAlert = {
-          id: `alert-wd-${now}`,
-          kind: 'new_withdrawal',
-          title: 'New Withdrawal Request',
-          detail: `${prev.profile.displayName} (@${prev.profile.username}) · ${formatRupees(cleanAmt)} to ${providerLabel} (${accountNumber})`,
-          amount: cleanAmt,
-          username: prev.profile.username,
-          targetPage: 'withdrawals',
-          read: false,
-          timestamp: ts,
-        };
-
         const walletPatch = updateActiveWalletBalance(
           prev,
           sessionUsername,
@@ -5273,38 +5990,25 @@ export function FarmProvider({ children }: { children: React.ReactNode }) {
           payoutAccounts: nextAccounts,
           withdrawalRequests: [newReq, ...prev.withdrawalRequests],
           adminLiveAlerts: [wdAlert, ...(prev.adminLiveAlerts ?? [])].slice(0, 50),
-          transactions: [
-            {
-              id: `tx-${reqId}`,
-              type: 'withdrawal',
-              title: `Withdrawal Request (${providerLabel})`,
-              detail: `${accountTitle} · ${accountNumber} · Waiting for admin approval`,
-              amountLabel: `-${formatRupees(cleanAmt)}`,
-              positive: false,
-              timestamp: ts,
-              method: 'Pending Approval',
-            },
-            ...prev.transactions,
-          ],
-          notifications: [
-            {
-              id: `notif-${reqId}`,
-              title: 'Withdrawal Request Submitted',
-              body: `${formatRupees(cleanAmt)} to ${providerLabel} (${accountNumber}) is pending admin approval.`,
-              time: 'Just now',
-              read: false,
-              targetScreen: 'withdraw',
-            },
-            ...prev.notifications,
-          ],
+          transactions: [txEntry, ...prev.transactions],
+          notifications: [notifEntry, ...prev.notifications],
         };
       });
+
+      void persistNewWithdrawalToCloud(
+        newReq,
+        wdAlert,
+        txEntry,
+        notifEntry,
+        sessionUsername,
+        cleanAmt
+      );
 
       const msg = 'Withdrawal request submitted! Waiting for admin approval.';
       showToast(msg, 'info');
       return { ok: true, message: msg };
     },
-    [openAuthPrompt, sessionUsername, showToast, state]
+    [openAuthPrompt, persistNewWithdrawalToCloud, sessionUsername, showToast, state]
   );
 
   const approveWithdrawalRequest = useCallback(
@@ -6544,78 +7248,52 @@ export function FarmProvider({ children }: { children: React.ReactNode }) {
         return;
       }
 
-      const targetUsername = resolvedCurrent
-        ? state.profile.username
-        : (adminTarget?.username ?? 'user');
+      const ownerInfo = resolveWithdrawalOwner(
+        {
+          username: existing.username || adminTarget?.username,
+          accountNumber: existing.accountNumber,
+          accountTitle: existing.accountTitle,
+        },
+        state.adminUsers,
+        state.profile
+      );
+      const targetUsername = ownerInfo.username;
+      const auditEntry = makeAudit({
+        action: 'APPROVE_WITHDRAWAL',
+        targetType: 'withdrawal',
+        targetId: id,
+        targetLabel: `@${targetUsername} · ${formatRupees(existing.amount)}`,
+        oldValue: 'Pending',
+        newValue: `Paid (${cleanRef})`,
+        reason: `Released to ${existing.accountTitle} (${existing.accountNumber})`,
+      });
+
+      pendingWithdrawalDecisionsRef.current.set(id, {
+        status: 'Approved',
+        reviewedAt: now,
+        payoutRef: cleanRef,
+        username: targetUsername,
+      });
 
       setState((prev) => {
-        if (resolvedCurrent) {
-          const target = prev.withdrawalRequests.find((r) => r.id === id);
-          if (!target || target.status !== 'Pending') return prev;
-          const ledger: LedgerEntry = {
-            id: `ldg-${Date.now()}`,
-            username: prev.profile.username,
-            type: 'withdrawal',
-            amount: -target.amount,
-            balanceBefore: prev.walletBalance + (target.source === 'egg-sale' ? 0 : target.amount),
-            balanceAfter: prev.walletBalance,
-            refId: cleanRef,
-            note: `${target.providerLabel} payout paid to ${target.accountNumber}`,
-            createdBy: activeAdmin.email,
-            timestamp: now,
-          };
-          return {
-            ...prev,
-            totalWithdrawn: prev.totalWithdrawn + target.amount,
-            withdrawalRequests: prev.withdrawalRequests.map((r) =>
-              r.id === id
-                ? { ...r, status: 'Approved', payoutRef: cleanRef, reviewedAt: now }
-                : r
-            ),
-            transactions: prev.transactions.map((tx) =>
-              tx.id === `tx-${id}`
-                ? {
-                    ...tx,
-                    title: `Withdrawal Paid (${target.providerLabel})`,
-                    detail: `Sent to ${target.accountTitle} · ${target.accountNumber} · Ref: ${cleanRef}`,
-                    method: target.providerLabel,
-                  }
-                : tx
-            ),
-            notifications: [
-              {
-                id: `notif-wdok-${Date.now()}`,
-                title: 'Withdrawal Paid!',
-                body: `${formatRupees(target.amount)} sent to ${target.providerLabel} (${target.accountNumber}) · Ref: ${cleanRef}.`,
-                time: 'Just now',
-                read: false,
-                targetScreen: 'withdraw',
-              },
-              ...prev.notifications,
-            ],
-            ledgerEntries: [ledger, ...prev.ledgerEntries],
-            auditLogs: [
-              makeAudit({
-                action: 'APPROVE_WITHDRAWAL',
-                targetType: 'withdrawal',
-                targetId: id,
-                targetLabel: `@${prev.profile.username} · ${formatRupees(target.amount)}`,
-                oldValue: 'Pending',
-                newValue: `Paid (${cleanRef})`,
-                reason: `Released to ${target.accountTitle} (${target.accountNumber})`,
-              }),
-              ...prev.auditLogs,
-            ],
-          };
-        }
-
-        const target = prev.adminWithdrawals.find((w) => w.id === id);
+        const target = resolvedCurrent
+          ? prev.withdrawalRequests.find((r) => r.id === id)
+          : prev.adminWithdrawals.find((w) => w.id === id);
         if (!target || target.status !== 'Pending') return prev;
-        const user = prev.adminUsers.find((u) => u.username === target.username);
-        const bal = user?.walletBalance ?? 0;
+        const owner = resolveWithdrawalOwner(
+          {
+            username: target.username || adminTarget?.username,
+            accountNumber: target.accountNumber,
+            accountTitle: target.accountTitle,
+          },
+          prev.adminUsers,
+          prev.profile
+        );
+        const nowMs = Date.now();
+        const bal = owner.isOwner ? prev.walletBalance : owner.user?.walletBalance ?? 0;
         const ledger: LedgerEntry = {
-          id: `ldg-${Date.now()}`,
-          username: target.username,
+          id: `ldg-${nowMs}`,
+          username: owner.username,
           type: 'withdrawal',
           amount: -target.amount,
           balanceBefore: bal + (target.source === 'egg-sale' ? 0 : target.amount),
@@ -6627,30 +7305,63 @@ export function FarmProvider({ children }: { children: React.ReactNode }) {
         };
         return {
           ...prev,
+          totalWithdrawn: owner.isOwner ? prev.totalWithdrawn + target.amount : prev.totalWithdrawn,
+          adminUsers: owner.isOwner
+            ? prev.adminUsers
+            : prev.adminUsers.map((u) =>
+                u.username.trim().toLowerCase() === owner.username.trim().toLowerCase()
+                  ? {
+                      ...u,
+                      totalWithdrawn: (u.totalWithdrawn ?? 0) + target.amount,
+                      walletUpdatedAt: nowMs,
+                    }
+                  : u
+              ),
+          withdrawalRequests: prev.withdrawalRequests.map((r) =>
+            r.id === id
+              ? { ...r, status: 'Approved', payoutRef: cleanRef, reviewedAt: now, username: owner.username }
+              : r
+          ),
           adminWithdrawals: prev.adminWithdrawals.map((w) =>
             w.id === id
               ? { ...w, status: 'Approved', payoutRef: cleanRef, reviewedAt: now }
               : w
           ),
-          adminUsers: prev.adminUsers.map((u) =>
-            u.username === target.username
-              ? { ...u, totalWithdrawn: u.totalWithdrawn + target.amount }
-              : u
+          transactions: prev.transactions.map((tx) =>
+            tx.id === `tx-${id}`
+              ? {
+                  ...tx,
+                  title: `Withdrawal Paid (${target.providerLabel})`,
+                  detail: `Sent to ${target.accountTitle} · ${target.accountNumber} · Ref: ${cleanRef}`,
+                  method: target.providerLabel,
+                }
+              : tx
           ),
-          ledgerEntries: [ledger, ...prev.ledgerEntries],
-          auditLogs: [
-            makeAudit({
-              action: 'APPROVE_WITHDRAWAL',
-              targetType: 'withdrawal',
-              targetId: id,
-              targetLabel: `@${target.username} · ${formatRupees(target.amount)}`,
-              oldValue: 'Pending',
-              newValue: `Paid (${cleanRef})`,
-              reason: `Released to ${target.accountTitle} (${target.accountNumber})`,
-            }),
-            ...prev.auditLogs,
+          notifications: [
+            {
+              id: `notif-wd-approved-${id}`,
+              title: 'Withdrawal Paid!',
+              body: `${formatRupees(target.amount)} sent to ${target.providerLabel} (${target.accountNumber}) · Ref: ${cleanRef}.`,
+              time: 'Just now',
+              read: false,
+              targetScreen: 'withdraw',
+            },
+            ...prev.notifications,
           ],
+          ledgerEntries: [ledger, ...prev.ledgerEntries],
+          auditLogs: [auditEntry, ...prev.auditLogs],
         };
+      });
+
+      void persistWithdrawalDecisionToCloud(id, 'Approved', {
+        payoutRef: cleanRef,
+        reviewedAt: now,
+        adminEmail: activeAdmin.email,
+        auditLog: auditEntry,
+      }).then((res) => {
+        if (!res.ok) {
+          showToast(`Cloud sync retry needed: ${res.error ?? 'Connection issue'}`, 'error');
+        }
       });
 
       showToast(
@@ -6661,9 +7372,11 @@ export function FarmProvider({ children }: { children: React.ReactNode }) {
     [
       activeAdmin.email,
       makeAudit,
+      persistWithdrawalDecisionToCloud,
       showToast,
+      state.adminUsers,
       state.adminWithdrawals,
-      state.profile.username,
+      state.profile,
       state.withdrawalRequests,
     ]
   );
@@ -6691,95 +7404,88 @@ export function FarmProvider({ children }: { children: React.ReactNode }) {
         return;
       }
 
-      const targetUsername = resolvedCurrent
-        ? state.profile.username
-        : (adminTarget?.username ?? 'user');
+      const ownerInfo = resolveWithdrawalOwner(
+        {
+          username: existing.username || adminTarget?.username,
+          accountNumber: existing.accountNumber,
+          accountTitle: existing.accountTitle,
+        },
+        state.adminUsers,
+        state.profile
+      );
+      const targetUsername = ownerInfo.username;
+      const shouldRefundOuter = existing.source !== 'egg-sale';
+      const auditEntry = makeAudit({
+        action: 'REJECT_WITHDRAWAL',
+        targetType: 'withdrawal',
+        targetId: id,
+        targetLabel: `@${targetUsername} · ${formatRupees(existing.amount)}`,
+        oldValue: 'Pending',
+        newValue: shouldRefundOuter ? 'Rejected & Refunded' : 'Rejected',
+        reason: cleanReason,
+      });
+
+      pendingWithdrawalDecisionsRef.current.set(id, {
+        status: 'Rejected',
+        reviewedAt: now,
+        rejectReason: cleanReason,
+        username: targetUsername,
+      });
 
       setState((prev) => {
-        if (resolvedCurrent) {
-          const target = prev.withdrawalRequests.find((r) => r.id === id);
-          if (!target || target.status !== 'Pending') return prev;
-          const shouldRefund = target.source !== 'egg-sale';
-          const ledger: LedgerEntry = {
-            id: `ldg-${Date.now()}`,
-            username: prev.profile.username,
-            type: 'refund',
-            amount: shouldRefund ? target.amount : 0,
-            balanceBefore: prev.walletBalance,
-            balanceAfter: prev.walletBalance + (shouldRefund ? target.amount : 0),
-            refId: id,
-            note: `Withdrawal rejected (${cleanReason})`,
-            createdBy: activeAdmin.email,
-            timestamp: now,
-          };
-          return {
-            ...prev,
-            walletBalance: prev.walletBalance + (shouldRefund ? target.amount : 0),
-            withdrawalRequests: prev.withdrawalRequests.map((r) =>
-              r.id === id
-                ? {
-                    ...r,
-                    status: 'Rejected',
-                    rejectReason: cleanReason,
-                    reviewedAt: now,
-                  }
-                : r
-            ),
-            transactions: prev.transactions.map((tx) =>
-              tx.id === `tx-${id}`
-                ? {
-                    ...tx,
-                    title: `Withdrawal Rejected (${target.providerLabel})`,
-                    detail: `${shouldRefund ? 'Refunded to wallet · ' : ''}Reason: ${cleanReason}`,
-                    method: shouldRefund ? 'Refunded' : 'Rejected',
-                  }
-                : tx
-            ),
-            notifications: [
-              {
-                id: `notif-wdrej-${Date.now()}`,
-                title: `Withdrawal Rejected (${formatRupees(target.amount)})`,
-                body: `Reason: ${cleanReason}. ${shouldRefund ? 'Refunded to wallet.' : 'Please contact support.'}`,
-                time: 'Just now',
-                read: false,
-                targetScreen: 'withdraw',
-              },
-              ...prev.notifications,
-            ],
-            ledgerEntries: [ledger, ...prev.ledgerEntries],
-            auditLogs: [
-              makeAudit({
-                action: 'REJECT_WITHDRAWAL',
-                targetType: 'withdrawal',
-                targetId: id,
-                targetLabel: `@${prev.profile.username} · ${formatRupees(target.amount)}`,
-                oldValue: 'Pending',
-                newValue: shouldRefund ? 'Rejected & Refunded' : 'Rejected',
-                reason: cleanReason,
-              }),
-              ...prev.auditLogs,
-            ],
-          };
-        }
-
-        const target = prev.adminWithdrawals.find((w) => w.id === id);
+        const target = resolvedCurrent
+          ? prev.withdrawalRequests.find((r) => r.id === id)
+          : prev.adminWithdrawals.find((w) => w.id === id);
         if (!target || target.status !== 'Pending') return prev;
-        const user = prev.adminUsers.find((u) => u.username === target.username);
-        const before = user?.walletBalance ?? 0;
+        const owner = resolveWithdrawalOwner(
+          {
+            username: target.username || adminTarget?.username,
+            accountNumber: target.accountNumber,
+            accountTitle: target.accountTitle,
+          },
+          prev.adminUsers,
+          prev.profile
+        );
+        const shouldRefund = target.source !== 'egg-sale';
+        const nowMs = Date.now();
+        const before = owner.isOwner ? prev.walletBalance : owner.user?.walletBalance ?? 0;
         const ledger: LedgerEntry = {
-          id: `ldg-${Date.now()}`,
-          username: target.username,
+          id: `ldg-${nowMs}`,
+          username: owner.username,
           type: 'refund',
-          amount: target.amount,
+          amount: shouldRefund ? target.amount : 0,
           balanceBefore: before,
-          balanceAfter: before + target.amount,
+          balanceAfter: before + (shouldRefund ? target.amount : 0),
           refId: id,
-          note: `Withdrawal rejected & refunded (${cleanReason})`,
+          note: `Withdrawal rejected (${cleanReason})`,
           createdBy: activeAdmin.email,
           timestamp: now,
         };
         return {
           ...prev,
+          walletBalance: owner.isOwner && shouldRefund ? prev.walletBalance + target.amount : prev.walletBalance,
+          adminUsers: !owner.isOwner && shouldRefund
+            ? prev.adminUsers.map((u) =>
+                u.username.trim().toLowerCase() === owner.username.trim().toLowerCase()
+                  ? {
+                      ...u,
+                      walletBalance: (u.walletBalance ?? 0) + target.amount,
+                      walletUpdatedAt: nowMs,
+                    }
+                  : u
+              )
+            : prev.adminUsers,
+          withdrawalRequests: prev.withdrawalRequests.map((r) =>
+            r.id === id
+              ? {
+                  ...r,
+                  status: 'Rejected',
+                  rejectReason: cleanReason,
+                  reviewedAt: now,
+                  username: owner.username,
+                }
+              : r
+          ),
           adminWithdrawals: prev.adminWithdrawals.map((w) =>
             w.id === id
               ? {
@@ -6790,38 +7496,56 @@ export function FarmProvider({ children }: { children: React.ReactNode }) {
                 }
               : w
           ),
-          adminUsers: prev.adminUsers.map((u) =>
-            u.username === target.username
-              ? { ...u, walletBalance: u.walletBalance + target.amount }
-              : u
+          transactions: prev.transactions.map((tx) =>
+            tx.id === `tx-${id}`
+              ? {
+                  ...tx,
+                  title: `Withdrawal Rejected (${target.providerLabel})`,
+                  detail: `${shouldRefund ? 'Refunded to wallet · ' : ''}Reason: ${cleanReason}`,
+                  method: shouldRefund ? 'Refunded' : 'Rejected',
+                }
+              : tx
           ),
-          ledgerEntries: [ledger, ...prev.ledgerEntries],
-          auditLogs: [
-            makeAudit({
-              action: 'REJECT_WITHDRAWAL',
-              targetType: 'withdrawal',
-              targetId: id,
-              targetLabel: `@${target.username} · ${formatRupees(target.amount)}`,
-              oldValue: 'Pending',
-              newValue: 'Rejected & Refunded',
-              reason: cleanReason,
-            }),
-            ...prev.auditLogs,
+          notifications: [
+            {
+              id: `notif-wd-rejected-${id}`,
+              title: `Withdrawal Rejected (${formatRupees(target.amount)})`,
+              body: `Reason: ${cleanReason}. ${shouldRefund ? 'Refunded to wallet.' : 'Please contact support.'}`,
+              time: 'Just now',
+              read: false,
+              targetScreen: 'withdraw',
+            },
+            ...prev.notifications,
           ],
+          ledgerEntries: [ledger, ...prev.ledgerEntries],
+          auditLogs: [auditEntry, ...prev.auditLogs],
         };
       });
 
+      void persistWithdrawalDecisionToCloud(id, 'Rejected', {
+        reason: cleanReason,
+        reviewedAt: now,
+        adminEmail: activeAdmin.email,
+        auditLog: auditEntry,
+      }).then((res) => {
+        if (!res.ok) {
+          showToast(`Cloud sync retry needed: ${res.error ?? 'Connection issue'}`, 'error');
+        }
+      });
+
       showToast(
-        `Withdrawal rejected & refunded for @${targetUsername}.`,
+        `Withdrawal rejected${shouldRefundOuter ? ' & refunded' : ''} for @${targetUsername}.`,
         'info'
       );
     },
     [
       activeAdmin.email,
       makeAudit,
+      persistWithdrawalDecisionToCloud,
       showToast,
+      state.adminUsers,
       state.adminWithdrawals,
-      state.profile.username,
+      state.profile,
       state.withdrawalRequests,
     ]
   );
