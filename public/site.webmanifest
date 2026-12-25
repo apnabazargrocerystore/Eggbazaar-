@@ -1,0 +1,20 @@
+{
+  "name": "EggBazaar — Buy Hens. Sell Eggs. Grow Your Business.",
+  "short_name": "EggBazaar",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#ffe0f0",
+  "theme_color": "#c21869",
+  "icons": [
+    {
+      "src": "/favicon-192x192.png",
+      "sizes": "192x192",
+      "type": "image/png"
+    },
+    {
+      "src": "/favicon-512x512.png",
+      "sizes": "512x512",
+      "type": "image/png"
+    }
+  ]
+}
