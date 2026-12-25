@@ -400,7 +400,27 @@ export function AdminGrowthSection({ mode, canEdit, onConfirm }: Props) {
       };
     };
 
+    const normalizeRef = (raw?: string | null) =>
+      (raw ?? '').trim().replace(/^@/, '').toLowerCase();
+
+    const ownerUser = state.profile.username.trim();
+    const ownerKey = normalizeRef(ownerUser);
+    const ownerRefsCount =
+      isAdminProfile && ownerKey
+        ? state.adminUsers.filter((x) => normalizeRef(x.referredBy) === ownerKey).length
+        : 0;
+
     const perfRows = [
+      ...(isAdminProfile && ownerUser && ownerRefsCount > 0
+        ? [
+            {
+              username: ownerUser,
+              displayName: state.profile.displayName || 'Owner Admin',
+              referredBy: { id: '', name: 'Owner Account', isDirect: true },
+              totalRefs: ownerRefsCount,
+            },
+          ]
+        : []),
       ...(includeCurrentProfile
         ? [
             {
@@ -412,14 +432,15 @@ export function AdminGrowthSection({ mode, canEdit, onConfirm }: Props) {
           ]
         : []),
       ...state.adminUsers.map((u) => {
+        const uname = normalizeRef(u.username);
         const directMatches = state.adminUsers.filter(
-          (x) => x.referredBy.toLowerCase() === u.username.toLowerCase()
+          (x) => normalizeRef(x.referredBy) === uname
         ).length;
         return {
           username: u.username,
           displayName: u.displayName,
           referredBy: resolveRef(u.referredBy),
-          totalRefs: u.referralJoinsL1 ?? directMatches,
+          totalRefs: Math.max(u.referralJoinsL1 ?? 0, directMatches),
         };
       }),
     ];

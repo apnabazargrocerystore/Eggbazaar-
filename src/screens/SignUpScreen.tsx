@@ -1,4 +1,4 @@
-import { useState, type FormEvent } from 'react';
+import { useEffect, useState, type FormEvent } from 'react';
 import {
   AlertCircle,
   CheckCircle2,
@@ -31,6 +31,12 @@ export function SignUpScreen() {
   const [acceptedTerms, setAcceptedTerms] = useState(true);
   const [showPassword, setShowPassword] = useState(false);
   const [error, setError] = useState('');
+
+  useEffect(() => {
+    if (pendingReferralCode && !referralCode) {
+      setReferralCode(pendingReferralCode);
+    }
+  }, [pendingReferralCode, referralCode]);
 
   const cleanUsername = username.trim().toLowerCase();
   const usernameFormatOk = /^[a-z0-9_]{4,20}$/.test(cleanUsername);

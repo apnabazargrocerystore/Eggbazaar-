@@ -1,5 +1,5 @@
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
-import { doc, onSnapshot, setDoc } from 'firebase/firestore';
+import { doc, getDoc, onSnapshot, runTransaction, setDoc } from 'firebase/firestore';
 import {
   OperationType,
   db,
@@ -25,6 +25,7 @@ import {
 import type {
   AccountPreferences,
   AdminAccount,
+  AdminDirectoryUser,
   AdminLiveAlert,
   AdminRole,
   AdminSettings,
@@ -338,6 +339,158 @@ function ensureOwnerAccount(list: LocalAccount[]): LocalAccount[] {
     );
   }
   return cleaned;
+}
+
+const FALLBACK_REFERRERS = new Set(['', 'none', 'direct', 'eggbazaar_official', 'owner']);
+
+function cleanRefKey(raw?: string | null): string {
+  return (raw ?? '').trim().replace(/^@/, '').toLowerCase();
+}
+
+function isFallbackReferrer(raw?: string | null): boolean {
+  return FALLBACK_REFERRERS.has(cleanRefKey(raw));
+}
+
+function pickPreferredReferrer(first?: string | null, second?: string | null): string {
+  const a = (first ?? '').trim().replace(/^@/, '');
+  const b = (second ?? '').trim().replace(/^@/, '');
+  if (!isFallbackReferrer(a)) return a;
+  if (!isFallbackReferrer(b)) return b;
+  return a || b || 'eggbazaar_official';
+}
+
+function isRealNonOwnerAccount(acc?: LocalAccount | null): acc is LocalAccount {
+  if (!acc || !acc.username) return false;
+  const u = acc.username.trim().toLowerCase();
+  if (!u || LEGACY_DEMO_USERNAMES.has(u)) return false;
+  if (u === OWNER_ADMIN_ACCOUNT.username.toLowerCase()) return false;
+  return true;
+}
+
+function mergeAccountLists(
+  primary: LocalAccount[],
+  secondary: LocalAccount[]
+): LocalAccount[] {
+  const map = new Map<string, LocalAccount>();
+  for (const raw of secondary) {
+    if (!raw || !raw.username) continue;
+    const key = raw.username.trim().toLowerCase();
+    if (!key || LEGACY_DEMO_USERNAMES.has(key)) continue;
+    map.set(key, raw);
+  }
+  for (const raw of primary) {
+    if (!raw || !raw.username) continue;
+    const key = raw.username.trim().toLowerCase();
+    if (!key || LEGACY_DEMO_USERNAMES.has(key)) continue;
+    const prev = map.get(key);
+    if (!prev) {
+      map.set(key, raw);
+    } else {
+      map.set(key, {
+        ...prev,
+        ...raw,
+        phone: raw.phone || prev.phone,
+        email: raw.email || prev.email,
+        displayName: raw.displayName || prev.displayName,
+        referredBy: pickPreferredReferrer(raw.referredBy, prev.referredBy),
+        joinedDate: raw.joinedDate || prev.joinedDate,
+      });
+    }
+  }
+  return ensureOwnerAccount(Array.from(map.values()));
+}
+
+function accountToAdminUser(acc: LocalAccount): AdminDirectoryUser {
+  const username = acc.username.trim().toLowerCase();
+  return {
+    id: `usr-${username}`,
+    username,
+    displayName: acc.displayName || acc.username,
+    email: acc.email || `${username}@eggbazaar.app`,
+    phone: acc.phone || '',
+    joinedDate: acc.joinedDate || formatTodayLabel(),
+    referredBy: pickPreferredReferrer(acc.referredBy, 'eggbazaar_official'),
+    hens: 0,
+    eggsCollected: 0,
+    eggsSold: 0,
+    walletBalance: 0,
+    totalDeposits: 0,
+    totalWithdrawn: 0,
+    status: 'Active',
+  };
+}
+
+function mergeAdminUsers(
+  primary: AdminDirectoryUser[],
+  secondary: AdminDirectoryUser[],
+  allAccounts: LocalAccount[]
+): AdminDirectoryUser[] {
+  const map = new Map<string, AdminDirectoryUser>();
+  const ownerKey = OWNER_ADMIN_ACCOUNT.username.toLowerCase();
+
+  const ingest = (list: AdminDirectoryUser[], preferIncoming: boolean) => {
+    for (const u of list) {
+      if (!u || !u.username) continue;
+      const key = u.username.trim().toLowerCase();
+      if (!key || key === ownerKey || LEGACY_DUMMY_USER_IDS.has(u.id) || LEGACY_DUMMY_USERNAMES.has(key)) {
+        continue;
+      }
+      const prev = map.get(key);
+      if (!prev) {
+        map.set(key, {
+          ...u,
+          referredBy: pickPreferredReferrer(u.referredBy, ''),
+        });
+      } else {
+        const base = preferIncoming ? prev : u;
+        const top = preferIncoming ? u : prev;
+        map.set(key, {
+          ...base,
+          ...top,
+          id: base.id || top.id,
+          username: top.username || base.username,
+          displayName: top.displayName || base.displayName,
+          email: top.email || base.email,
+          phone: top.phone || base.phone,
+          joinedDate: top.joinedDate || base.joinedDate,
+          referredBy: pickPreferredReferrer(top.referredBy, base.referredBy),
+          referralJoinsL1: Math.max(top.referralJoinsL1 ?? 0, base.referralJoinsL1 ?? 0),
+          notes: top.notes ?? base.notes,
+        });
+      }
+    }
+  };
+
+  ingest(secondary, false);
+  ingest(primary, true);
+
+  for (const acc of allAccounts) {
+    if (!isRealNonOwnerAccount(acc)) continue;
+    const key = acc.username.trim().toLowerCase();
+    const prev = map.get(key);
+    if (!prev) {
+      map.set(key, accountToAdminUser(acc));
+    } else if (isFallbackReferrer(prev.referredBy) && !isFallbackReferrer(acc.referredBy)) {
+      map.set(key, {
+        ...prev,
+        referredBy: pickPreferredReferrer(acc.referredBy, prev.referredBy),
+      });
+    }
+  }
+
+  const merged = Array.from(map.values());
+  const refCounts = new Map<string, number>();
+  for (const u of merged) {
+    const ref = cleanRefKey(u.referredBy);
+    if (ref && !FALLBACK_REFERRERS.has(ref) && ref !== cleanRefKey(u.username)) {
+      refCounts.set(ref, (refCounts.get(ref) ?? 0) + 1);
+    }
+  }
+  return merged.map((u) => {
+    const liveCount = refCounts.get(cleanRefKey(u.username)) ?? 0;
+    const nextCount = Math.max(u.referralJoinsL1 ?? 0, liveCount);
+    return u.referralJoinsL1 === nextCount ? u : { ...u, referralJoinsL1: nextCount };
+  });
 }
 
 interface BlockedSignups {
@@ -857,15 +1010,158 @@ export function FarmProvider({ children }: { children: React.ReactNode }) {
     setAuthPrompt(null);
   }, []);
 
-  const isExternalSyncRef = useRef(false);
+  const isExternalStateSyncRef = useRef(false);
+  const isExternalAccountsSyncRef = useRef(false);
   const isCloudStateIncomingRef = useRef(false);
   const isCloudAccountsIncomingRef = useRef(false);
   const lastCloudStateFingerprintRef = useRef<string>('');
   const lastCloudAccountsFingerprintRef = useRef<string>('');
   const cloudReadyRef = useRef(false);
+  const pendingDirtyStateRef = useRef(false);
+  const pendingDirtyAccountsRef = useRef(false);
+  const pendingLocalAccountsRef = useRef<LocalAccount[]>([]);
+  const pendingLocalUsersRef = useRef<AdminDirectoryUser[]>([]);
+  const pendingLocalAlertsRef = useRef<AdminLiveAlert[]>([]);
+  const accountsRef = useRef<LocalAccount[]>(accounts);
+  const sessionUsernameRef = useRef<string | null>(sessionUsername);
+  accountsRef.current = accounts;
+  sessionUsernameRef.current = sessionUsername;
   const channelRef = useRef<BroadcastChannel | null>(null);
   const latestAlertIdRef = useRef<string | null>(
     state.adminLiveAlerts?.[0]?.id ?? null
+  );
+
+  const persistNewSignupToCloud = useCallback(
+    async (
+      newAccount: LocalAccount,
+      newAdminUserEntry: AdminDirectoryUser,
+      newUserAlert: AdminLiveAlert
+    ) => {
+      const accountsDocRef = doc(db, 'accounts', 'registry');
+      const stateDocRef = doc(db, 'app_state', 'global');
+      const newUname = newAccount.username.trim().toLowerCase();
+      const refKey = cleanRefKey(newAccount.referredBy);
+
+      const syncAccountsDoc = async () => {
+        try {
+          await runTransaction(db, async (tx) => {
+            const snap = await tx.get(accountsDocRef);
+            const existing = snap.exists()
+              ? ((snap.data() as { list?: LocalAccount[] })?.list ?? [])
+              : [];
+            const merged = stripUndefinedDeep(
+              mergeAccountLists([newAccount, ...accountsRef.current], existing)
+            );
+            lastCloudAccountsFingerprintRef.current = JSON.stringify(merged);
+            tx.set(accountsDocRef, { list: merged, updatedAt: Date.now() }, { merge: true });
+          });
+        } catch {
+          const snap = await getDoc(accountsDocRef).catch(() => null);
+          const existing =
+            snap && snap.exists()
+              ? ((snap.data() as { list?: LocalAccount[] })?.list ?? [])
+              : [];
+          const merged = stripUndefinedDeep(
+            mergeAccountLists([newAccount, ...accountsRef.current], existing)
+          );
+          lastCloudAccountsFingerprintRef.current = JSON.stringify(merged);
+          await setDoc(
+            accountsDocRef,
+            { list: merged, updatedAt: Date.now() },
+            { merge: true }
+          );
+        }
+        pendingLocalAccountsRef.current = pendingLocalAccountsRef.current.filter(
+          (a) => a.username.trim().toLowerCase() !== newUname
+        );
+      };
+
+      const syncStateDirectory = async () => {
+        try {
+          await runTransaction(db, async (tx) => {
+            const snap = await tx.get(stateDocRef);
+            if (!snap.exists()) return;
+            const rawPayload = (snap.data() as { payload?: FarmState })?.payload;
+            if (!rawPayload || !Array.isArray(rawPayload.plans)) return;
+            const cleanRemote = sanitizeFarmState(rawPayload);
+            const mergedUsers = mergeAdminUsers(
+              cleanRemote.adminUsers,
+              [newAdminUserEntry],
+              [newAccount, ...accountsRef.current]
+            ).map((u) =>
+              refKey && refKey !== newUname && cleanRefKey(u.username) === refKey
+                ? {
+                    ...u,
+                    referralJoinsL1: Math.max(
+                      u.referralJoinsL1 ?? 0,
+                      cleanRemote.adminUsers.filter(
+                        (x) => cleanRefKey(x.referredBy) === refKey
+                      ).length + (cleanRefKey(newAdminUserEntry.referredBy) === refKey ? 1 : 0)
+                    ),
+                  }
+                : u
+            );
+            const existingAlerts = Array.isArray(cleanRemote.adminLiveAlerts)
+              ? cleanRemote.adminLiveAlerts
+              : [];
+            const hasAlert = existingAlerts.some((a) => a.id === newUserAlert.id);
+            const mergedAlerts = hasAlert
+              ? existingAlerts
+              : [newUserAlert, ...existingAlerts].slice(0, 50);
+            const nextPayload = stripUndefinedDeep({
+              ...cleanRemote,
+              adminUsers: mergedUsers,
+              adminLiveAlerts: mergedAlerts,
+            });
+            const { coopSecondsRemaining: _skip, ...fpObj } = nextPayload;
+            lastCloudStateFingerprintRef.current = JSON.stringify(fpObj);
+            tx.set(stateDocRef, { payload: nextPayload, updatedAt: Date.now() }, { merge: true });
+          });
+        } catch {
+          const snap = await getDoc(stateDocRef).catch(() => null);
+          if (!snap || !snap.exists()) return;
+          const rawPayload = (snap.data() as { payload?: FarmState })?.payload;
+          if (!rawPayload || !Array.isArray(rawPayload.plans)) return;
+          const cleanRemote = sanitizeFarmState(rawPayload);
+          const mergedUsers = mergeAdminUsers(
+            cleanRemote.adminUsers,
+            [newAdminUserEntry],
+            [newAccount, ...accountsRef.current]
+          );
+          const existingAlerts = Array.isArray(cleanRemote.adminLiveAlerts)
+            ? cleanRemote.adminLiveAlerts
+            : [];
+          const hasAlert = existingAlerts.some((a) => a.id === newUserAlert.id);
+          const mergedAlerts = hasAlert
+            ? existingAlerts
+            : [newUserAlert, ...existingAlerts].slice(0, 50);
+          const nextPayload = stripUndefinedDeep({
+            ...cleanRemote,
+            adminUsers: mergedUsers,
+            adminLiveAlerts: mergedAlerts,
+          });
+          const { coopSecondsRemaining: _skip, ...fpObj } = nextPayload;
+          lastCloudStateFingerprintRef.current = JSON.stringify(fpObj);
+          await setDoc(stateDocRef, { payload: nextPayload, updatedAt: Date.now() }, { merge: true });
+        }
+        pendingLocalUsersRef.current = pendingLocalUsersRef.current.filter(
+          (u) => u.username.trim().toLowerCase() !== newUname
+        );
+        pendingLocalAlertsRef.current = pendingLocalAlertsRef.current.filter(
+          (a) => a.id !== newUserAlert.id
+        );
+      };
+
+      await Promise.all([
+        syncAccountsDoc().catch((error) => {
+          logFirestoreSyncError(error, OperationType.WRITE, 'accounts/registry');
+        }),
+        syncStateDirectory().catch((error) => {
+          logFirestoreSyncError(error, OperationType.WRITE, 'app_state/global');
+        }),
+      ]);
+    },
+    []
   );
 
   // Connect to owner's Firebase Firestore (eggbazar-4bf04) for real-time cross-device sync
@@ -879,7 +1175,13 @@ export function FarmProvider({ children }: { children: React.ReactNode }) {
       stateDocRef,
       (snap) => {
         cloudReadyRef.current = true;
-        if (!snap.exists()) return;
+        if (!snap.exists()) {
+          if (pendingDirtyStateRef.current) {
+            pendingDirtyStateRef.current = false;
+            setState((prev) => ({ ...prev }));
+          }
+          return;
+        }
         const incoming = snap.data() as { payload?: FarmState };
         const rawNext = incoming?.payload;
         if (!rawNext || !Array.isArray(rawNext.plans)) return;
@@ -891,7 +1193,13 @@ export function FarmProvider({ children }: { children: React.ReactNode }) {
         const fp = JSON.stringify(restClean);
         const hadDummyData = rawFp !== fp;
 
-        if (!hadDummyData && fp === lastCloudStateFingerprintRef.current) return;
+        if (
+          !hadDummyData &&
+          pendingLocalUsersRef.current.length === 0 &&
+          fp === lastCloudStateFingerprintRef.current
+        ) {
+          return;
+        }
 
         const newestAlert = cleanNext.adminLiveAlerts?.[0];
         const isBrandNewAlert =
@@ -900,16 +1208,67 @@ export function FarmProvider({ children }: { children: React.ReactNode }) {
           !newestAlert!.read;
         latestAlertIdRef.current = newestAlert?.id ?? null;
 
-        if (!hadDummyData) {
-          // Only suppress echoing back when Firestore was already clean
+        if (!hadDummyData && pendingLocalUsersRef.current.length === 0) {
+          // Only suppress echoing back when Firestore was already clean and no pending signup needs merging
           lastCloudStateFingerprintRef.current = fp;
           isCloudStateIncomingRef.current = true;
-          isExternalSyncRef.current = true;
+          isExternalStateSyncRef.current = true;
         }
-        setState((prev) => ({
-          ...cleanNext,
-          coopSecondsRemaining: prev.coopSecondsRemaining,
-        }));
+        setState((prev) => {
+          const allKnownAccounts = mergeAccountLists(
+            pendingLocalAccountsRef.current,
+            accountsRef.current
+          );
+          const mergedUsers = mergeAdminUsers(
+            cleanNext.adminUsers,
+            [...pendingLocalUsersRef.current, ...prev.adminUsers],
+            allKnownAccounts
+          );
+          const existingAlertIds = new Set(
+            (cleanNext.adminLiveAlerts ?? []).map((a) => a.id)
+          );
+          const missingPendingAlerts = pendingLocalAlertsRef.current.filter(
+            (a) => !existingAlertIds.has(a.id)
+          );
+          const mergedAlerts = [
+            ...missingPendingAlerts,
+            ...(cleanNext.adminLiveAlerts ?? []),
+          ].slice(0, 50);
+
+          // Keep the active logged-in user's identity intact if another device pushed state
+          const activeUname = sessionUsernameRef.current;
+          const activeAcc = activeUname
+            ? allKnownAccounts.find(
+                (a) => a.username.trim().toLowerCase() === activeUname.trim().toLowerCase()
+              )
+            : null;
+          const keepProfile = activeAcc
+            ? {
+                ...cleanNext.profile,
+                username: activeAcc.username,
+                displayName: activeAcc.displayName,
+                email: activeAcc.email,
+                phone: activeAcc.phone,
+                referredBy: activeAcc.referredBy,
+                joinedDate: activeAcc.joinedDate,
+              }
+            : cleanNext.profile;
+          const keepReferrals = activeAcc
+            ? {
+                ...cleanNext.referrals,
+                inviteUrl: buildReferralInviteUrl(activeAcc.username),
+              }
+            : cleanNext.referrals;
+
+          return {
+            ...cleanNext,
+            profile: keepProfile,
+            referrals: keepReferrals,
+            adminUsers: mergedUsers,
+            adminLiveAlerts: mergedAlerts,
+            coopSecondsRemaining: prev.coopSecondsRemaining,
+          };
+        });
 
         if (isBrandNewAlert && newestAlert) {
           setToast({
@@ -927,18 +1286,53 @@ export function FarmProvider({ children }: { children: React.ReactNode }) {
     const unsubAccounts = onSnapshot(
       accountsDocRef,
       (snap) => {
-        if (!snap.exists()) return;
+        cloudReadyRef.current = true;
+        if (!snap.exists()) {
+          if (pendingDirtyAccountsRef.current) {
+            pendingDirtyAccountsRef.current = false;
+            setAccounts((prev) => [...prev]);
+          }
+          return;
+        }
         const incoming = snap.data() as { list?: LocalAccount[] };
         const next = incoming?.list;
         if (!Array.isArray(next)) return;
 
-        const fp = JSON.stringify(next);
-        if (fp === lastCloudAccountsFingerprintRef.current) return;
-        lastCloudAccountsFingerprintRef.current = fp;
+        const merged = mergeAccountLists(
+          [...pendingLocalAccountsRef.current, ...accountsRef.current],
+          next
+        );
+        const fp = JSON.stringify(merged);
+        const remoteFp = JSON.stringify(ensureOwnerAccount(next));
+        if (fp === lastCloudAccountsFingerprintRef.current && fp === remoteFp) return;
 
-        isCloudAccountsIncomingRef.current = true;
-        isExternalSyncRef.current = true;
-        setAccounts(ensureOwnerAccount(next));
+        if (fp === remoteFp) {
+          lastCloudAccountsFingerprintRef.current = fp;
+          isCloudAccountsIncomingRef.current = true;
+          isExternalAccountsSyncRef.current = true;
+        }
+        accountsRef.current = merged;
+        setAccounts(merged);
+
+        // Immediately reconcile any real accounts missing from state.adminUsers
+        setState((prev) => {
+          const nextUsers = mergeAdminUsers(prev.adminUsers, pendingLocalUsersRef.current, merged);
+          if (
+            nextUsers.length === prev.adminUsers.length &&
+            nextUsers.every((u, i) => {
+              const p = prev.adminUsers[i];
+              return (
+                p &&
+                p.username === u.username &&
+                p.referredBy === u.referredBy &&
+                (p.referralJoinsL1 ?? 0) === (u.referralJoinsL1 ?? 0)
+              );
+            })
+          ) {
+            return prev;
+          }
+          return { ...prev, adminUsers: nextUsers };
+        });
       },
       (error) => {
         logFirestoreSyncError(error, OperationType.GET, 'accounts/registry');
@@ -963,8 +1357,15 @@ export function FarmProvider({ children }: { children: React.ReactNode }) {
         const isBrandNewAlert =
           Boolean(newestAlert) && newestAlert!.id !== latestAlertIdRef.current && !newestAlert!.read;
         latestAlertIdRef.current = newestAlert?.id ?? null;
-        isExternalSyncRef.current = true;
-        setState(next);
+        isExternalStateSyncRef.current = true;
+        setState((prev) => ({
+          ...next,
+          adminUsers: mergeAdminUsers(
+            next.adminUsers,
+            [...pendingLocalUsersRef.current, ...prev.adminUsers],
+            accountsRef.current
+          ),
+        }));
         if (isBrandNewAlert && newestAlert) {
           setToast({
             id: Date.now() + Math.floor(Math.random() * 1000),
@@ -982,8 +1383,10 @@ export function FarmProvider({ children }: { children: React.ReactNode }) {
       try {
         const next = JSON.parse(raw) as LocalAccount[];
         if (!Array.isArray(next)) return;
-        isExternalSyncRef.current = true;
-        setAccounts(ensureOwnerAccount(next));
+        isExternalAccountsSyncRef.current = true;
+        setAccounts((prev) =>
+          mergeAccountLists([...pendingLocalAccountsRef.current, ...prev], next)
+        );
       } catch {
         // Ignore
       }
@@ -1020,8 +1423,8 @@ export function FarmProvider({ children }: { children: React.ReactNode }) {
 
   useEffect(() => {
     latestAlertIdRef.current = state.adminLiveAlerts?.[0]?.id ?? null;
-    if (isExternalSyncRef.current) {
-      isExternalSyncRef.current = false;
+    if (isExternalStateSyncRef.current) {
+      isExternalStateSyncRef.current = false;
       isCloudStateIncomingRef.current = false;
       return;
     }
@@ -1044,7 +1447,11 @@ export function FarmProvider({ children }: { children: React.ReactNode }) {
     if (fp === lastCloudStateFingerprintRef.current) return;
 
     const timer = window.setTimeout(() => {
-      if (!cloudReadyRef.current) return;
+      if (!cloudReadyRef.current) {
+        pendingDirtyStateRef.current = true;
+        return;
+      }
+      pendingDirtyStateRef.current = false;
       lastCloudStateFingerprintRef.current = fp;
       const cleaned = stripUndefinedDeep(persistable);
       setDoc(
@@ -1052,6 +1459,7 @@ export function FarmProvider({ children }: { children: React.ReactNode }) {
         { payload: cleaned, updatedAt: Date.now() },
         { merge: true }
       ).catch((error) => {
+        pendingDirtyStateRef.current = true;
         logFirestoreSyncError(error, OperationType.WRITE, 'app_state/global');
       });
     }, 1200);
@@ -1060,8 +1468,8 @@ export function FarmProvider({ children }: { children: React.ReactNode }) {
   }, [state]);
 
   useEffect(() => {
-    if (isExternalSyncRef.current) {
-      isExternalSyncRef.current = false;
+    if (isExternalAccountsSyncRef.current) {
+      isExternalAccountsSyncRef.current = false;
       isCloudAccountsIncomingRef.current = false;
       return;
     }
@@ -1082,7 +1490,11 @@ export function FarmProvider({ children }: { children: React.ReactNode }) {
     if (fp === lastCloudAccountsFingerprintRef.current) return;
 
     const timer = window.setTimeout(() => {
-      if (!cloudReadyRef.current) return;
+      if (!cloudReadyRef.current) {
+        pendingDirtyAccountsRef.current = true;
+        return;
+      }
+      pendingDirtyAccountsRef.current = false;
       lastCloudAccountsFingerprintRef.current = fp;
       const cleaned = stripUndefinedDeep(accounts);
       setDoc(
@@ -1090,6 +1502,7 @@ export function FarmProvider({ children }: { children: React.ReactNode }) {
         { list: cleaned, updatedAt: Date.now() },
         { merge: true }
       ).catch((error) => {
+        pendingDirtyAccountsRef.current = true;
         logFirestoreSyncError(error, OperationType.WRITE, 'accounts/registry');
       });
     }, 800);
@@ -1501,46 +1914,57 @@ export function FarmProvider({ children }: { children: React.ReactNode }) {
         joinedDate,
       };
 
-      setAccounts((prev) => [newAccount, ...prev]);
-
-      // Welcome the new farmer, immediately register them in Admin Directory, and push a live alert!
       const signupNow = Date.now();
       const signupTs = formatNowTimestamp();
+      const newAdminUserEntry: AdminDirectoryUser = {
+        id: `usr-${username}-${signupNow}`,
+        username,
+        displayName,
+        email,
+        phone: phoneDigits,
+        joinedDate,
+        referredBy,
+        hens: 0,
+        eggsCollected: 0,
+        eggsSold: 0,
+        walletBalance: 0,
+        totalDeposits: 0,
+        totalWithdrawn: 0,
+        status: 'Active',
+      };
+      const newUserAlert: AdminLiveAlert = {
+        id: `alert-usr-${signupNow}`,
+        kind: 'new_user',
+        title: 'New Verified User Joined',
+        detail: `${displayName} (@${username}) · ${phoneDigits} · ${email} · Ref @${referredBy}`,
+        username,
+        targetPage: 'users',
+        read: false,
+        timestamp: signupTs,
+      };
+
+      pendingLocalAccountsRef.current = [
+        newAccount,
+        ...pendingLocalAccountsRef.current.filter((a) => a.username.toLowerCase() !== username),
+      ];
+      pendingLocalUsersRef.current = [
+        newAdminUserEntry,
+        ...pendingLocalUsersRef.current.filter((u) => u.username.toLowerCase() !== username),
+      ];
+      pendingLocalAlertsRef.current = [
+        newUserAlert,
+        ...pendingLocalAlertsRef.current.filter((a) => a.id !== newUserAlert.id),
+      ];
+
+      setAccounts((prev) => mergeAccountLists([newAccount], prev));
+
+      // Welcome the new farmer, immediately register them in Admin Directory, and push a live alert!
       setState((prev) => {
-        const alreadyInDirectory = prev.adminUsers.some(
-          (u) => u.username.toLowerCase() === username
-        );
-        const newAdminUserEntry = {
-          id: `usr-${username}-${signupNow}`,
-          username,
-          displayName,
-          email,
-          phone: phoneDigits,
-          joinedDate,
-          referredBy,
-          hens: 0,
-          eggsCollected: 0,
-          eggsSold: 0,
-          walletBalance: 0,
-          totalDeposits: 0,
-          totalWithdrawn: 0,
-          status: 'Active' as const,
-        };
-        const cleanRef = referredBy.replace(/^@/, '').toLowerCase();
-        const newUserAlert: AdminLiveAlert = {
-          id: `alert-usr-${signupNow}`,
-          kind: 'new_user',
-          title: 'New Verified User Joined',
-          detail: `${displayName} (@${username}) · ${phoneDigits} · ${email} · Ref @${referredBy}`,
-          username,
-          targetPage: 'users',
-          read: false,
-          timestamp: signupTs,
-        };
-        const updatedDirectory = prev.adminUsers.map((u) =>
-          cleanRef !== username && u.username.toLowerCase() === cleanRef
-            ? { ...u, referralJoinsL1: (u.referralJoinsL1 ?? 0) + 1 }
-            : u
+        const nextAccounts = mergeAccountLists([newAccount], accountsRef.current);
+        const mergedUsers = mergeAdminUsers(
+          [newAdminUserEntry, ...prev.adminUsers],
+          pendingLocalUsersRef.current,
+          nextAccounts
         );
         return {
           ...prev,
@@ -1572,9 +1996,7 @@ export function FarmProvider({ children }: { children: React.ReactNode }) {
             desiHenClaimed: false,
             inviteUrl: buildReferralInviteUrl(username),
           },
-          adminUsers: alreadyInDirectory
-            ? updatedDirectory
-            : [newAdminUserEntry, ...updatedDirectory],
+          adminUsers: mergedUsers,
           adminLiveAlerts: [newUserAlert, ...(prev.adminLiveAlerts ?? [])].slice(0, 50),
           notifications: [
             {
@@ -1588,6 +2010,9 @@ export function FarmProvider({ children }: { children: React.ReactNode }) {
           ],
         };
       });
+
+      // Immediately persist signup & referral into Firestore without waiting for debounce or cloudReadyRef
+      void persistNewSignupToCloud(newAccount, newAdminUserEntry, newUserAlert);
 
       setSessionUsername(username);
       setHasCompletedOnboarding(true);
@@ -1604,7 +2029,7 @@ export function FarmProvider({ children }: { children: React.ReactNode }) {
       showToast(`Account created! Welcome to EggBazaar, ${displayName}!`, 'success');
       return { ok: true, message: 'Account created.' };
     },
-    [accounts, clearPendingReferralCode, pendingReferralCode, showToast, state.adminUsers]
+    [accounts, clearPendingReferralCode, pendingReferralCode, persistNewSignupToCloud, showToast, state.adminUsers]
   );
 
   const logout = useCallback(() => {

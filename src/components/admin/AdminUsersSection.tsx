@@ -179,8 +179,9 @@ export function AdminUsersSection({ canEditMoney, canBan, onConfirm, onViewAsUse
     };
 
     const others: UnifiedUserRow[] = state.adminUsers.map((u) => {
+      const uname = u.username.trim().replace(/^@/, '').toLowerCase();
       const directMatches = state.adminUsers.filter(
-        (x) => x.referredBy.toLowerCase() === u.username.toLowerCase()
+        (x) => (x.referredBy ?? '').trim().replace(/^@/, '').toLowerCase() === uname
       ).length;
       return {
         id: u.id,
@@ -202,7 +203,7 @@ export function AdminUsersSection({ canEditMoney, canBan, onConfirm, onViewAsUse
         banReason: u.banReason,
         banInstructions: u.banInstructions,
         notes: u.notes ?? '',
-        totalReferrals: u.referralJoinsL1 ?? directMatches,
+        totalReferrals: Math.max(u.referralJoinsL1 ?? 0, directMatches),
       };
     });
 
