@@ -471,6 +471,8 @@ function mergeAdminUsers(
           joinedDate: top.joinedDate || base.joinedDate,
           referredBy: pickPreferredReferrer(top.referredBy, base.referredBy),
           referralJoinsL1: Math.max(top.referralJoinsL1 ?? 0, base.referralJoinsL1 ?? 0),
+          hens: Math.max(top.hens ?? 0, base.hens ?? 0),
+          eggsCollected: Math.max(top.eggsCollected ?? 0, base.eggsCollected ?? 0),
           walletBalance: pickBaseWallet ? base.walletBalance ?? 0 : top.walletBalance ?? 0,
           totalWithdrawn: pickBaseWallet ? base.totalWithdrawn ?? 0 : top.totalWithdrawn ?? 0,
           totalDeposits: Math.max(topDep, baseDep),
@@ -920,6 +922,35 @@ function reconcileDepositAndReferralBonusEggs(st: FarmState): {
     }
   }
 
+  // Heal Owner's referral bonus counters if a non-owner snapshot previously reset them to 0
+  const ownerRefRewardedCount = nextUsers.filter(
+    (u) =>
+      !isOwnerUsername(u.username) &&
+      u.referralBonusAwardedToReferrer &&
+      cleanRefKey(u.referredBy) === ownerKey
+  ).length;
+  const expectedOwnerRefEggs = ownerRefRewardedCount * referrerBonus;
+  if (
+    ownerRefRewardedCount > 0 &&
+    (nextReferrals.referralRewardsEggs ?? 0) < expectedOwnerRefEggs
+  ) {
+    const missingEggs = expectedOwnerRefEggs - (nextReferrals.referralRewardsEggs ?? 0);
+    const ownerRefs = nextUsers.filter((x) => cleanRefKey(x.referredBy) === ownerKey);
+    changed = true;
+    nextReferrals = {
+      ...nextReferrals,
+      totalReferrals: Math.max(nextReferrals.totalReferrals ?? 0, ownerRefs.length),
+      activeReferrals: Math.max(
+        nextReferrals.activeReferrals ?? 0,
+        ownerRefs.filter((x) => (x.totalDeposits ?? 0) > 0 || x.hens > 0).length
+      ),
+      referralRewardsEggs: expectedOwnerRefEggs,
+      claimedEggsCount: Math.max(nextReferrals.claimedEggsCount ?? 0, expectedOwnerRefEggs),
+      availableBonusEggs: (nextReferrals.availableBonusEggs ?? 0) + missingEggs,
+      lastClaimAt: nextReferrals.lastClaimAt || ts,
+    };
+  }
+
   if (!changed) return { state: st, changed: false };
   return {
     changed: true,
@@ -927,6 +958,207 @@ function reconcileDepositAndReferralBonusEggs(st: FarmState): {
       ...st,
       adminUsers: nextUsers,
       referrals: nextReferrals,
+      transactions: [...newTxs, ...(st.transactions ?? [])],
+      notifications: [...newNotifs, ...(st.notifications ?? [])],
+    },
+  };
+}
+
+function isPlanOwnedBy(plan: HenPlan, activeUsername?: string | null): boolean {
+  if (!activeUsername || isOwnerUsername(activeUsername)) {
+    return !plan.ownerUsername || isOwnerUsername(plan.ownerUsername);
+  }
+  return (plan.ownerUsername ?? '').trim().toLowerCase() === activeUsername.trim().toLowerCase();
+}
+
+function mergeHenPlans(primary: HenPlan[], secondary: HenPlan[]): HenPlan[] {
+  const byId = new Map<string, HenPlan>();
+  const order: string[] = [];
+
+  const upsert = (plan: HenPlan, isPrimary: boolean) => {
+    if (!plan?.id) return;
+    const prev = byId.get(plan.id);
+    if (!prev) {
+      byId.set(plan.id, plan);
+      order.push(plan.id);
+      return;
+    }
+    const prevAcc = prev.lastAccrualAt ?? 0;
+    const nextAcc = plan.lastAccrualAt ?? 0;
+    const ownerUsername = prev.ownerUsername || plan.ownerUsername;
+    let chosen: HenPlan;
+    if (nextAcc > prevAcc) {
+      chosen = plan;
+    } else if (prevAcc > nextAcc) {
+      chosen = prev;
+    } else if ((plan.collectedEggs ?? 0) > (prev.collectedEggs ?? 0)) {
+      chosen = plan;
+    } else if ((prev.collectedEggs ?? 0) > (plan.collectedEggs ?? 0)) {
+      chosen = prev;
+    } else {
+      chosen = isPrimary ? plan : prev;
+    }
+    byId.set(plan.id, ownerUsername ? { ...chosen, ownerUsername } : chosen);
+  };
+
+  for (const p of primary) upsert(p, true);
+  for (const p of secondary) upsert(p, false);
+  return order.map((id) => byId.get(id)!).filter(Boolean);
+}
+
+function mergeTransactions(
+  primary: FarmTransaction[],
+  secondary: FarmTransaction[]
+): FarmTransaction[] {
+  const seen = new Set<string>();
+  const out: FarmTransaction[] = [];
+  for (const tx of primary) {
+    if (!tx?.id || seen.has(tx.id)) continue;
+    seen.add(tx.id);
+    out.push(tx);
+  }
+  for (const tx of secondary) {
+    if (!tx?.id || seen.has(tx.id)) continue;
+    seen.add(tx.id);
+    out.push(tx);
+  }
+  return out;
+}
+
+function reconcileLostHenPurchases(st: FarmState): {
+  state: FarmState;
+  changed: boolean;
+} {
+  if (!Array.isArray(st.adminUsers) || st.adminUsers.length === 0) {
+    return { state: st, changed: false };
+  }
+  let changed = false;
+  const now = Date.now();
+  const today = formatTodayLabel();
+  const ts = formatNowTimestamp();
+  const existingPlans = Array.isArray(st.plans) ? st.plans : [];
+  const nextPlans = [...existingPlans];
+  const nextUsers = st.adminUsers.map((u) => ({ ...u }));
+  const newTxs: FarmTransaction[] = [];
+  const newNotifs: FarmNotification[] = [];
+  const existingPlanIds = new Set(existingPlans.map((p) => p.id));
+  const existingTxIds = new Set((st.transactions ?? []).map((t) => t.id));
+  const existingNotifIds = new Set((st.notifications ?? []).map((n) => n.id));
+  const farmiPrice = st.henUnitPrice > 0 ? st.henUnitPrice : 700;
+  const desiPrice = st.desiHenUnitPrice > 0 ? st.desiHenUnitPrice : farmiPrice;
+  const eggRate = st.eggRate > 0 ? st.eggRate : 40;
+  const withdrawals = Array.isArray(st.withdrawalRequests) ? st.withdrawalRequests : [];
+
+  for (let i = 0; i < nextUsers.length; i++) {
+    const u = nextUsers[i];
+    const uKey = u.username.trim().toLowerCase();
+    if (!uKey || isOwnerUsername(uKey)) continue;
+
+    const ownedPlans = nextPlans.filter(
+      (p) => (p.ownerUsername ?? '').trim().toLowerCase() === uKey
+    );
+    const activeOwnedQty = ownedPlans
+      .filter((p) => p.status === 'Active')
+      .reduce((sum, p) => sum + p.quantity, 0);
+
+    if (activeOwnedQty > (u.hens ?? 0)) {
+      u.hens = activeOwnedQty;
+      changed = true;
+    }
+
+    const recoveryPlanId = `plan-recovered-${uKey}`;
+    if (
+      (u.hens ?? 0) > 0 ||
+      ownedPlans.length > 0 ||
+      existingPlanIds.has(recoveryPlanId) ||
+      (u.totalDeposits ?? 0) <= 0
+    ) {
+      continue;
+    }
+
+    const userPhone11 = normalizePkPhone11(u.phone);
+    const hasWithdrawal = withdrawals.some((w) => {
+      if (w.status === 'Rejected') return false;
+      const wPhone = normalizePkPhone11(w.accountNumber);
+      const wTitle = (w.accountTitle ?? '').trim().toLowerCase();
+      return (
+        (userPhone11 && wPhone === userPhone11) ||
+        (wTitle && wTitle === (u.displayName ?? '').trim().toLowerCase())
+      );
+    });
+    if (hasWithdrawal) continue;
+
+    const soldBonusEggs = Math.max(0, (u.freeEggsClaimed ?? 0) - (u.bonusEggs ?? 0));
+    const soldBonusValue = soldBonusEggs * eggRate;
+    const missingSpend =
+      (u.totalDeposits ?? 0) + soldBonusValue - (u.walletBalance ?? 0) - (u.totalWithdrawn ?? 0);
+
+    if (missingSpend < Math.min(farmiPrice, desiPrice)) continue;
+
+    const isDesi = missingSpend % desiPrice === 0 && missingSpend % farmiPrice !== 0;
+    const unitPrice = isDesi ? desiPrice : farmiPrice;
+    const qty = Math.floor(missingSpend / unitPrice);
+    if (qty <= 0) continue;
+
+    const breed: HenBreed = isDesi ? 'desi' : 'farmi';
+    const breedLabel = isDesi ? 'DESI HEN' : 'FARMI HEN';
+    const planName = `${breedLabel} #1`;
+    const recoveredPlan: HenPlan = {
+      id: recoveryPlanId,
+      name: planName,
+      breed,
+      ownerUsername: u.username,
+      purchasedDate: today,
+      quantity: qty,
+      dailyEggRate: 1,
+      collectedEggs: qty,
+      availableToSell: qty,
+      totalDays: 300,
+      remainingDays: 300,
+      unitPrice,
+      status: 'Active',
+      lastAccrualAt: now,
+    };
+
+    nextPlans.unshift(recoveredPlan);
+    existingPlanIds.add(recoveryPlanId);
+    u.hens = qty;
+    changed = true;
+
+    const txId = `tx-recovered-${uKey}`;
+    if (!existingTxIds.has(txId)) {
+      newTxs.push({
+        id: txId,
+        type: 'purchase',
+        title: `Bought ${qty} ${qty === 1 ? breedLabel : `${breedLabel}S`}`,
+        detail: `${planName} · Restored to @${u.username} My Farm + ${qty} starter ${qty === 1 ? 'egg' : 'eggs'}`,
+        amountLabel: `-${formatRupees(qty * unitPrice)}`,
+        positive: false,
+        timestamp: ts,
+        method: 'EggBazaar Wallet',
+      });
+    }
+
+    const notifId = `notif-recovered-${uKey}`;
+    if (!existingNotifIds.has(notifId)) {
+      newNotifs.push({
+        id: notifId,
+        title: `${breedLabel} Restored to My Farm!`,
+        body: `@${u.username}'s purchased ${qty} ${qty === 1 ? breedLabel : `${breedLabel}S`} (+${qty} starter ${qty === 1 ? 'egg' : 'eggs'}) ${qty === 1 ? 'is' : 'are'} now active in My Farm.`,
+        time: 'Just now',
+        read: false,
+        targetScreen: 'my-farm',
+      });
+    }
+  }
+
+  if (!changed) return { state: st, changed: false };
+  return {
+    changed: true,
+    state: {
+      ...st,
+      plans: nextPlans,
+      adminUsers: nextUsers,
       transactions: [...newTxs, ...(st.transactions ?? [])],
       notifications: [...newNotifs, ...(st.notifications ?? [])],
     },
@@ -1403,94 +1635,179 @@ function loadPendingReferralCode(): string {
 }
 
 const MS_PER_DAY = 86_400_000;
+const PKT_OFFSET_MS = 5 * 60 * 60 * 1000; // Pakistan Standard Time (UTC+5)
+const MORNING_HOUR_PKT = 6; // Every morning at 06:00 AM PKT
+
+function getPktDateKey(ms: number): string {
+  const pkt = new Date(ms + PKT_OFFSET_MS);
+  const y = pkt.getUTCFullYear();
+  const m = String(pkt.getUTCMonth() + 1).padStart(2, '0');
+  const d = String(pkt.getUTCDate()).padStart(2, '0');
+  return `${y}-${m}-${d}`;
+}
+
+function getLastMorningDropMs(nowMs: number): number {
+  const pkt = new Date(nowMs + PKT_OFFSET_MS);
+  const dropUtc =
+    Date.UTC(
+      pkt.getUTCFullYear(),
+      pkt.getUTCMonth(),
+      pkt.getUTCDate(),
+      MORNING_HOUR_PKT,
+      0,
+      0,
+      0
+    ) - PKT_OFFSET_MS;
+  return dropUtc <= nowMs ? dropUtc : dropUtc - MS_PER_DAY;
+}
+
+function getNextMorningDropMs(nowMs: number): number {
+  return getLastMorningDropMs(nowMs) + MS_PER_DAY;
+}
+
+function getSecondsUntilNextMorning(nowMs: number): number {
+  return Math.max(1, Math.min(86400, Math.ceil((getNextMorningDropMs(nowMs) - nowMs) / 1000)));
+}
+
+function countMorningDropsBetween(
+  anchorMs: number,
+  nowMs: number
+): { count: number; lastDropMs: number } {
+  const firstDrop = getNextMorningDropMs(anchorMs);
+  const lastDrop = getLastMorningDropMs(nowMs);
+  if (lastDrop < firstDrop) {
+    return { count: 0, lastDropMs: anchorMs };
+  }
+  const count = Math.floor((lastDrop - firstDrop) / MS_PER_DAY) + 1;
+  return { count, lastDropMs: lastDrop };
+}
 
 function runAutoDailyEggAccrual(
   prev: FarmState,
-  nowMs: number,
-  forceOneCycle = false
+  nowMs: number
 ): FarmState {
   if (prev.plans.length === 0) {
     return prev.lastEggAccrualAt ? prev : { ...prev, lastEggAccrualAt: nowMs };
   }
 
-  let farmiAdded = 0;
-  let desiAdded = 0;
   let anyChanged = false;
+  let totalAddedAll = 0;
+  const perOwner = new Map<
+    string,
+    { username: string; farmi: number; desi: number; total: number; lastDropMs: number }
+  >();
 
   const updatedPlans = prev.plans.map((plan) => {
-    if (plan.status !== 'Active' || plan.remainingDays <= 0) return plan;
+    if (plan.status !== 'Active' || plan.remainingDays <= 0 || plan.quantity <= 0) return plan;
 
-    const anchor = typeof plan.lastAccrualAt === 'number' ? plan.lastAccrualAt : nowMs;
-    const elapsedDays = forceOneCycle
-      ? 1
-      : Math.floor((nowMs - anchor) / MS_PER_DAY);
-
-    if (elapsedDays < 1) {
-      if (typeof plan.lastAccrualAt !== 'number') {
-        anyChanged = true;
-        return { ...plan, lastAccrualAt: anchor };
-      }
-      return plan;
+    if (typeof plan.lastAccrualAt !== 'number') {
+      anyChanged = true;
+      return { ...plan, lastAccrualAt: nowMs };
     }
 
-    const daysToCredit = Math.min(plan.remainingDays, elapsedDays);
+    const { count: elapsedMornings, lastDropMs } = countMorningDropsBetween(
+      plan.lastAccrualAt,
+      nowMs
+    );
+    if (elapsedMornings < 1) return plan;
+
+    const daysToCredit = Math.min(plan.remainingDays, elapsedMornings);
     if (daysToCredit <= 0) return plan;
 
-    const earned = daysToCredit * plan.quantity * plan.dailyEggRate;
+    // Strictly 1 fresh egg per active hen per morning
+    const earned = daysToCredit * plan.quantity;
     const nextRemaining = Math.max(0, plan.remainingDays - daysToCredit);
     const breed: HenBreed = plan.breed === 'desi' ? 'desi' : 'farmi';
-    if (breed === 'desi') desiAdded += earned;
-    else farmiAdded += earned;
+    const ownerUsername = plan.ownerUsername || OWNER_ADMIN_ACCOUNT.username;
+    const ownerKey = ownerUsername.trim().toLowerCase();
+    const bucket = perOwner.get(ownerKey) ?? {
+      username: ownerUsername,
+      farmi: 0,
+      desi: 0,
+      total: 0,
+      lastDropMs,
+    };
+    if (breed === 'desi') bucket.desi += earned;
+    else bucket.farmi += earned;
+    bucket.total += earned;
+    if (lastDropMs > bucket.lastDropMs) bucket.lastDropMs = lastDropMs;
+    perOwner.set(ownerKey, bucket);
 
+    totalAddedAll += earned;
     anyChanged = true;
     return {
       ...plan,
+      dailyEggRate: 1,
       collectedEggs: plan.collectedEggs + earned,
       availableToSell: plan.availableToSell + earned,
       remainingDays: nextRemaining,
       status: nextRemaining === 0 ? ('Completed' as const) : ('Active' as const),
-      lastAccrualAt: forceOneCycle ? nowMs : anchor + daysToCredit * MS_PER_DAY,
+      lastAccrualAt: lastDropMs,
     };
   });
 
   if (!anyChanged) return prev;
 
-  const totalAdded = farmiAdded + desiAdded;
-  if (totalAdded <= 0) {
+  if (totalAddedAll <= 0) {
     return { ...prev, plans: updatedPlans, lastEggAccrualAt: nowMs };
   }
 
-  const parts: string[] = [];
-  if (farmiAdded > 0) parts.push(`${farmiAdded} Farmi`);
-  if (desiAdded > 0) parts.push(`${desiAdded} Desi`);
-  const detailText = `${parts.join(' + ')} daily ${totalAdded === 1 ? 'egg' : 'eggs'} added automatically from active hens`;
   const ts = formatNowTimestamp();
+  const existingTxIds = new Set((prev.transactions ?? []).map((t) => t.id));
+  const existingNotifIds = new Set((prev.notifications ?? []).map((n) => n.id));
+  const newTxs: FarmTransaction[] = [];
+  const newNotifs: FarmNotification[] = [];
+  const nextUsers = Array.isArray(prev.adminUsers)
+    ? prev.adminUsers.map((u) => {
+        const hit = perOwner.get(u.username.trim().toLowerCase());
+        if (!hit || isOwnerUsername(u.username)) return u;
+        return {
+          ...u,
+          eggsCollected: (u.eggsCollected ?? 0) + hit.total,
+        };
+      })
+    : prev.adminUsers;
 
-  const harvestTx: FarmTransaction = {
-    id: `tx-auto-${nowMs}`,
-    type: 'harvest',
-    title: 'Auto Daily Egg Harvest',
-    detail: detailText,
-    amountLabel: `+${totalAdded} ${totalAdded === 1 ? 'Egg' : 'Eggs'}`,
-    positive: true,
-    timestamp: ts,
-  };
+  for (const [ownerKey, bucket] of perOwner.entries()) {
+    const pktKey = getPktDateKey(bucket.lastDropMs);
+    const parts: string[] = [];
+    if (bucket.farmi > 0) parts.push(`${bucket.farmi} Farmi`);
+    if (bucket.desi > 0) parts.push(`${bucket.desi} Desi`);
+    const detailText = `${parts.join(' + ')} morning ${bucket.total === 1 ? 'egg' : 'eggs'} added automatically for @${bucket.username} (1 egg/hen/day)`;
 
-  const harvestNotif: FarmNotification = {
-    id: `notif-auto-${nowMs}`,
-    title: `+${totalAdded} Daily ${totalAdded === 1 ? 'Egg' : 'Eggs'} Added!`,
-    body: `${detailText}. Ready to view in My Farm or sell anytime.`,
-    time: 'Just now',
-    read: false,
-    targetScreen: 'my-farm',
-  };
+    const txId = `tx-morning-${ownerKey}-${pktKey}`;
+    if (!existingTxIds.has(txId)) {
+      newTxs.push({
+        id: txId,
+        type: 'harvest',
+        title: 'Morning Daily Egg Harvest',
+        detail: detailText,
+        amountLabel: `+${bucket.total} ${bucket.total === 1 ? 'Egg' : 'Eggs'}`,
+        positive: true,
+        timestamp: ts,
+      });
+    }
+
+    const notifId = `notif-morning-${ownerKey}-${pktKey}`;
+    if (!existingNotifIds.has(notifId)) {
+      newNotifs.push({
+        id: notifId,
+        title: `+${bucket.total} Morning ${bucket.total === 1 ? 'Egg' : 'Eggs'} Ready!`,
+        body: `${detailText}. Sell anytime or keep stocking in your account.`,
+        time: 'Just now',
+        read: false,
+        targetScreen: 'my-farm',
+      });
+    }
+  }
 
   return {
     ...prev,
     plans: updatedPlans,
+    adminUsers: nextUsers,
     lastEggAccrualAt: nowMs,
-    transactions: [harvestTx, ...prev.transactions],
-    notifications: [harvestNotif, ...prev.notifications],
+    transactions: [...newTxs, ...(prev.transactions ?? [])],
+    notifications: [...newNotifs, ...(prev.notifications ?? [])],
   };
 }
 
@@ -1549,6 +1866,8 @@ export function FarmProvider({ children }: { children: React.ReactNode }) {
   const pendingLocalUsersRef = useRef<AdminDirectoryUser[]>([]);
   const pendingLocalAlertsRef = useRef<AdminLiveAlert[]>([]);
   const pendingLocalDepositsRef = useRef<DepositRequest[]>([]);
+  const pendingLocalPlansRef = useRef<HenPlan[]>([]);
+  const pendingLocalTransactionsRef = useRef<FarmTransaction[]>([]);
   const pendingDepositDecisionsRef = useRef<
     Map<
       string,
@@ -1770,6 +2089,110 @@ export function FarmProvider({ children }: { children: React.ReactNode }) {
         }
         pendingLocalDepositsRef.current = pendingLocalDepositsRef.current.filter(
           (d) => d.id !== newReq.id
+        );
+      } catch (error) {
+        logFirestoreSyncError(error, OperationType.WRITE, 'app_state/global');
+      }
+    },
+    []
+  );
+
+  const persistHenPurchaseToCloud = useCallback(
+    async (
+      newPlans: HenPlan[],
+      buyerUsername: string,
+      totalCost: number,
+      txEntry: FarmTransaction,
+      notifEntry: FarmNotification,
+      hensAdded: number
+    ) => {
+      const stateDocRef = doc(db, 'app_state', 'global');
+      const buyerKey = buyerUsername.trim().toLowerCase();
+      const now = Date.now();
+      const newPlanIds = new Set(newPlans.map((p) => p.id));
+
+      const applyToRemote = (rawPayload: FarmState): FarmState => {
+        const cleanRemote = sanitizeFarmState(rawPayload);
+        const mergedPlans = mergeHenPlans(
+          [...newPlans, ...pendingLocalPlansRef.current],
+          cleanRemote.plans
+        );
+        const mergedTxs = mergeTransactions(
+          [txEntry, ...pendingLocalTransactionsRef.current],
+          cleanRemote.transactions
+        );
+        const existingNotifs = Array.isArray(cleanRemote.notifications)
+          ? cleanRemote.notifications
+          : [];
+        const mergedNotifs = existingNotifs.some((n) => n.id === notifEntry.id)
+          ? existingNotifs
+          : [notifEntry, ...existingNotifs];
+
+        let nextRootWallet = cleanRemote.walletBalance;
+        let nextUsers = cleanRemote.adminUsers;
+        if (isOwnerUsername(buyerKey)) {
+          nextRootWallet = Math.max(0, (cleanRemote.walletBalance ?? 0) - totalCost);
+        } else {
+          const allUsers = mergeAdminUsers(
+            cleanRemote.adminUsers,
+            pendingLocalUsersRef.current,
+            accountsRef.current
+          );
+          nextUsers = allUsers.map((u) => {
+            if (u.username.trim().toLowerCase() !== buyerKey) return u;
+            const ownedQty = mergedPlans
+              .filter(
+                (p) =>
+                  p.status === 'Active' &&
+                  (p.ownerUsername ?? '').trim().toLowerCase() === buyerKey
+              )
+              .reduce((sum, p) => sum + p.quantity, 0);
+            return {
+              ...u,
+              walletBalance: Math.max(0, (u.walletBalance ?? 0) - totalCost),
+              hens: Math.max((u.hens ?? 0) + hensAdded, ownedQty),
+              walletUpdatedAt: now,
+            };
+          });
+        }
+
+        return stripUndefinedDeep({
+          ...cleanRemote,
+          walletBalance: nextRootWallet,
+          adminUsers: nextUsers,
+          plans: mergedPlans,
+          transactions: mergedTxs,
+          notifications: mergedNotifs,
+        });
+      };
+
+      try {
+        try {
+          await runTransaction(db, async (tx) => {
+            const snap = await tx.get(stateDocRef);
+            if (!snap.exists()) return;
+            const rawPayload = (snap.data() as { payload?: FarmState })?.payload;
+            if (!rawPayload || !Array.isArray(rawPayload.plans)) return;
+            const nextPayload = applyToRemote(rawPayload);
+            const { coopSecondsRemaining: _skip, ...fpObj } = nextPayload;
+            lastCloudStateFingerprintRef.current = JSON.stringify(fpObj);
+            tx.set(stateDocRef, { payload: nextPayload, updatedAt: Date.now() }, { merge: true });
+          });
+        } catch {
+          const snap = await getDoc(stateDocRef);
+          if (!snap.exists()) return;
+          const rawPayload = (snap.data() as { payload?: FarmState })?.payload;
+          if (!rawPayload || !Array.isArray(rawPayload.plans)) return;
+          const nextPayload = applyToRemote(rawPayload);
+          const { coopSecondsRemaining: _skip, ...fpObj } = nextPayload;
+          lastCloudStateFingerprintRef.current = JSON.stringify(fpObj);
+          await setDoc(stateDocRef, { payload: nextPayload, updatedAt: Date.now() }, { merge: true });
+        }
+        pendingLocalPlansRef.current = pendingLocalPlansRef.current.filter(
+          (p) => !newPlanIds.has(p.id)
+        );
+        pendingLocalTransactionsRef.current = pendingLocalTransactionsRef.current.filter(
+          (t) => t.id !== txEntry.id
         );
       } catch (error) {
         logFirestoreSyncError(error, OperationType.WRITE, 'app_state/global');
@@ -2095,6 +2518,12 @@ export function FarmProvider({ children }: { children: React.ReactNode }) {
           pendingLocalDepositsRef.current = pendingLocalDepositsRef.current.filter(
             (ld) => !cleanNext.depositRequests.some((d) => d.id === ld.id)
           );
+          pendingLocalPlansRef.current = pendingLocalPlansRef.current.filter(
+            (lp) => !cleanNext.plans.some((p) => p.id === lp.id)
+          );
+          pendingLocalTransactionsRef.current = pendingLocalTransactionsRef.current.filter(
+            (lt) => !cleanNext.transactions.some((t) => t.id === lt.id)
+          );
           const mergedUsers = mergeAdminUsers(
             cleanNext.adminUsers,
             [...pendingLocalUsersRef.current],
@@ -2125,6 +2554,14 @@ export function FarmProvider({ children }: { children: React.ReactNode }) {
               prev.adminDeposits,
               pendingDepositDecisionsRef.current
             );
+            const finalPlans = mergeHenPlans(
+              mergeHenPlans(pendingLocalPlansRef.current, cleanNext.plans),
+              prev.plans
+            );
+            const finalTxs = mergeTransactions(
+              mergeTransactions(pendingLocalTransactionsRef.current, cleanNext.transactions),
+              prev.transactions
+            );
             totalRealUsers = finalUsers.length;
             const activeUname = sessionUsernameRef.current;
             const activeAcc = activeUname
@@ -2134,6 +2571,8 @@ export function FarmProvider({ children }: { children: React.ReactNode }) {
               : null;
             const baseNext: FarmState = {
               ...cleanNext,
+              plans: finalPlans,
+              transactions: finalTxs,
               depositRequests: finalDeposits,
               adminDeposits: finalAdminDeposits,
               profile: activeAcc
@@ -2156,7 +2595,9 @@ export function FarmProvider({ children }: { children: React.ReactNode }) {
               adminUsers: finalUsers,
               coopSecondsRemaining: prev.coopSecondsRemaining,
             };
-            return reconcileDepositAndReferralBonusEggs(baseNext).state;
+            const withBonus = reconcileDepositAndReferralBonusEggs(baseNext).state;
+            const withRecovered = reconcileLostHenPurchases(withBonus).state;
+            return runAutoDailyEggAccrual(withRecovered, Date.now());
           });
         }
       } else {
@@ -2227,16 +2668,27 @@ export function FarmProvider({ children }: { children: React.ReactNode }) {
         pendingLocalDepositsRef.current = pendingLocalDepositsRef.current.filter(
           (ld) => !cleanNext.depositRequests.some((d) => d.id === ld.id)
         );
+        pendingLocalPlansRef.current = pendingLocalPlansRef.current.filter(
+          (lp) => !cleanNext.plans.some((p) => p.id === lp.id)
+        );
+        pendingLocalTransactionsRef.current = pendingLocalTransactionsRef.current.filter(
+          (lt) => !cleanNext.transactions.some((t) => t.id === lt.id)
+        );
         const hasPendingDepositWork =
           pendingLocalDepositsRef.current.length > 0 ||
-          pendingDepositDecisionsRef.current.size > 0;
+          pendingDepositDecisionsRef.current.size > 0 ||
+          pendingLocalPlansRef.current.length > 0 ||
+          pendingLocalTransactionsRef.current.length > 0;
 
         const hasMissingApprovedCredit =
           reconcileApprovedDepositsIntoUsers(
             cleanNext.adminUsers,
             cleanNext.depositRequests,
             cleanNext.profile
-          ).changed || reconcileDepositAndReferralBonusEggs(cleanNext).changed;
+          ).changed ||
+          reconcileDepositAndReferralBonusEggs(cleanNext).changed ||
+          reconcileLostHenPurchases(cleanNext).changed ||
+          runAutoDailyEggAccrual(cleanNext, Date.now()) !== cleanNext;
 
         if (
           !hadDummyData &&
@@ -2291,6 +2743,14 @@ export function FarmProvider({ children }: { children: React.ReactNode }) {
             prev.adminDeposits,
             pendingDepositDecisionsRef.current
           );
+          const mergedPlans = mergeHenPlans(
+            mergeHenPlans(pendingLocalPlansRef.current, cleanNext.plans),
+            prev.plans
+          );
+          const mergedTxs = mergeTransactions(
+            mergeTransactions(pendingLocalTransactionsRef.current, cleanNext.transactions),
+            prev.transactions
+          );
           const existingAlertIds = new Set(
             (cleanNext.adminLiveAlerts ?? []).map((a) => a.id)
           );
@@ -2329,6 +2789,8 @@ export function FarmProvider({ children }: { children: React.ReactNode }) {
 
           const nextSnapshotState: FarmState = {
             ...cleanNext,
+            plans: mergedPlans,
+            transactions: mergedTxs,
             depositRequests: mergedDeposits,
             adminDeposits: mergedAdminDeposits,
             profile: keepProfile,
@@ -2337,7 +2799,9 @@ export function FarmProvider({ children }: { children: React.ReactNode }) {
             adminLiveAlerts: mergedAlerts,
             coopSecondsRemaining: prev.coopSecondsRemaining,
           };
-          return reconcileDepositAndReferralBonusEggs(nextSnapshotState).state;
+          const withBonus = reconcileDepositAndReferralBonusEggs(nextSnapshotState).state;
+          const withRecovered = reconcileLostHenPurchases(withBonus).state;
+          return runAutoDailyEggAccrual(withRecovered, Date.now());
         });
 
         if (isBrandNewAlert && newestAlert) {
@@ -2570,20 +3034,65 @@ export function FarmProvider({ children }: { children: React.ReactNode }) {
               mergedDeposits,
               remotePayload?.profile ?? cleanedLocal.profile
             ).users;
+            const isNonOwnerSession =
+              Boolean(sessionUsernameRef.current) &&
+              !isOwnerUsername(sessionUsernameRef.current);
             const keepRootWallet =
-              sessionUsernameRef.current &&
-              !isOwnerUsername(sessionUsernameRef.current) &&
-              remotePayload
+              isNonOwnerSession && remotePayload
                 ? remotePayload.walletBalance
                 : cleanedLocal.walletBalance;
-            const reconciledPayload = reconcileDepositAndReferralBonusEggs({
+            const keepReferrals =
+              isNonOwnerSession && remotePayload?.referrals
+                ? {
+                    ...remotePayload.referrals,
+                    totalReferrals: Math.max(
+                      remotePayload.referrals.totalReferrals ?? 0,
+                      cleanedLocal.referrals?.totalReferrals ?? 0
+                    ),
+                    activeReferrals: Math.max(
+                      remotePayload.referrals.activeReferrals ?? 0,
+                      cleanedLocal.referrals?.activeReferrals ?? 0
+                    ),
+                    referralRewardsEggs: Math.max(
+                      remotePayload.referrals.referralRewardsEggs ?? 0,
+                      cleanedLocal.referrals?.referralRewardsEggs ?? 0
+                    ),
+                    claimedEggsCount: Math.max(
+                      remotePayload.referrals.claimedEggsCount ?? 0,
+                      cleanedLocal.referrals?.claimedEggsCount ?? 0
+                    ),
+                    availableBonusEggs: Math.max(
+                      remotePayload.referrals.availableBonusEggs ?? 0,
+                      cleanedLocal.referrals?.availableBonusEggs ?? 0
+                    ),
+                  }
+                : cleanedLocal.referrals;
+            const mergedPlans = mergeHenPlans(
+              mergeHenPlans(pendingLocalPlansRef.current, cleanedLocal.plans ?? []),
+              remotePayload?.plans ?? []
+            );
+            const mergedTxs = mergeTransactions(
+              mergeTransactions(
+                pendingLocalTransactionsRef.current,
+                cleanedLocal.transactions ?? []
+              ),
+              remotePayload?.transactions ?? []
+            );
+            const withBonus = reconcileDepositAndReferralBonusEggs({
               ...cleanedLocal,
               walletBalance: keepRootWallet,
+              referrals: keepReferrals,
+              plans: mergedPlans,
+              transactions: mergedTxs,
               depositRequests: mergedDeposits,
               adminDeposits: mergedAdminDeposits,
               adminUsers: healedUsers,
               adminLiveAlerts: mergedAlerts,
             } as FarmState).state;
+            const reconciledPayload = runAutoDailyEggAccrual(
+              reconcileLostHenPurchases(withBonus).state,
+              Date.now()
+            );
             const finalPayload = stripUndefinedDeep(reconciledPayload);
             lastCloudStateFingerprintRef.current = JSON.stringify(finalPayload);
             tx.set(stateDocRef, { payload: finalPayload, updatedAt: Date.now() }, { merge: true });
@@ -2625,19 +3134,64 @@ export function FarmProvider({ children }: { children: React.ReactNode }) {
               mergedDeposits,
               remotePayload?.profile ?? cleanedLocal.profile
             ).users;
+            const isNonOwnerSession =
+              Boolean(sessionUsernameRef.current) &&
+              !isOwnerUsername(sessionUsernameRef.current);
             const keepRootWallet =
-              sessionUsernameRef.current &&
-              !isOwnerUsername(sessionUsernameRef.current) &&
-              remotePayload
+              isNonOwnerSession && remotePayload
                 ? remotePayload.walletBalance
                 : cleanedLocal.walletBalance;
-            const reconciledPayload = reconcileDepositAndReferralBonusEggs({
+            const keepReferrals =
+              isNonOwnerSession && remotePayload?.referrals
+                ? {
+                    ...remotePayload.referrals,
+                    totalReferrals: Math.max(
+                      remotePayload.referrals.totalReferrals ?? 0,
+                      cleanedLocal.referrals?.totalReferrals ?? 0
+                    ),
+                    activeReferrals: Math.max(
+                      remotePayload.referrals.activeReferrals ?? 0,
+                      cleanedLocal.referrals?.activeReferrals ?? 0
+                    ),
+                    referralRewardsEggs: Math.max(
+                      remotePayload.referrals.referralRewardsEggs ?? 0,
+                      cleanedLocal.referrals?.referralRewardsEggs ?? 0
+                    ),
+                    claimedEggsCount: Math.max(
+                      remotePayload.referrals.claimedEggsCount ?? 0,
+                      cleanedLocal.referrals?.claimedEggsCount ?? 0
+                    ),
+                    availableBonusEggs: Math.max(
+                      remotePayload.referrals.availableBonusEggs ?? 0,
+                      cleanedLocal.referrals?.availableBonusEggs ?? 0
+                    ),
+                  }
+                : cleanedLocal.referrals;
+            const mergedPlans = mergeHenPlans(
+              mergeHenPlans(pendingLocalPlansRef.current, cleanedLocal.plans ?? []),
+              remotePayload?.plans ?? []
+            );
+            const mergedTxs = mergeTransactions(
+              mergeTransactions(
+                pendingLocalTransactionsRef.current,
+                cleanedLocal.transactions ?? []
+              ),
+              remotePayload?.transactions ?? []
+            );
+            const withBonus = reconcileDepositAndReferralBonusEggs({
               ...cleanedLocal,
               walletBalance: keepRootWallet,
+              referrals: keepReferrals,
+              plans: mergedPlans,
+              transactions: mergedTxs,
               depositRequests: mergedDeposits,
               adminDeposits: mergedAdminDeposits,
               adminUsers: healedUsers,
             } as FarmState).state;
+            const reconciledPayload = runAutoDailyEggAccrual(
+              reconcileLostHenPurchases(withBonus).state,
+              Date.now()
+            );
             const finalPayload = stripUndefinedDeep(reconciledPayload);
             lastCloudStateFingerprintRef.current = JSON.stringify(finalPayload);
             await setDoc(stateDocRef, { payload: finalPayload, updatedAt: Date.now() }, { merge: true });
@@ -2775,31 +3329,33 @@ export function FarmProvider({ children }: { children: React.ReactNode }) {
     });
   }, [accounts, sessionUsername]);
 
-  // Catch up any missed daily eggs automatically on initial load
+  // Catch up any missed morning eggs automatically on initial load & align countdown to 06:00 AM PKT
   useEffect(() => {
-    setState((prev) => runAutoDailyEggAccrual(prev, Date.now(), false));
+    const nowMs = Date.now();
+    setState((prev) => ({
+      ...runAutoDailyEggAccrual(prev, nowMs),
+      coopSecondsRemaining: getSecondsUntilNextMorning(nowMs),
+    }));
   }, []);
 
-  // Live countdown timer & automatic daily egg credit ONLY when signed in with active hens
+  // Live countdown to 06:00 AM PKT & real-time automatic morning egg laying (1 egg/hen/day)
   useEffect(() => {
     if (!sessionUsername) return;
     const timer = window.setInterval(() => {
       const nowMs = Date.now();
+      const nextSec = getSecondsUntilNextMorning(nowMs);
       setState((prev) => {
         const hasActiveHens = prev.plans.some((p) => p.status === 'Active' && p.quantity > 0);
         if (!hasActiveHens) {
-          return prev.coopSecondsRemaining === 86400
+          return prev.coopSecondsRemaining === nextSec
             ? prev
-            : { ...prev, coopSecondsRemaining: 86400 };
+            : { ...prev, coopSecondsRemaining: nextSec };
         }
-        const nextSec = prev.coopSecondsRemaining > 0 ? prev.coopSecondsRemaining - 1 : 86399;
-        if (prev.coopSecondsRemaining === 0) {
-          const credited = runAutoDailyEggAccrual(prev, nowMs, true);
-          return { ...credited, coopSecondsRemaining: nextSec };
-        }
-        const caughtUp = runAutoDailyEggAccrual(prev, nowMs, false);
+        const caughtUp = runAutoDailyEggAccrual(prev, nowMs);
         if (caughtUp === prev) {
-          return { ...prev, coopSecondsRemaining: nextSec };
+          return prev.coopSecondsRemaining === nextSec
+            ? prev
+            : { ...prev, coopSecondsRemaining: nextSec };
         }
         return { ...caughtUp, coopSecondsRemaining: nextSec };
       });
@@ -3565,11 +4121,12 @@ export function FarmProvider({ children }: { children: React.ReactNode }) {
 
       const now = Date.now();
       const timestamp = formatNowTimestamp();
+      const ownedPlansBefore = state.plans.filter((p) => isPlanOwnedBy(p, sessionUsername));
       const breedCount =
-        state.plans.filter((p) => (p.breed ?? 'farmi') === breed).length + 1;
+        ownedPlansBefore.filter((p) => (p.breed ?? 'farmi') === breed).length + 1;
       const planName = `${breedLabel} #${breedCount}`;
       const durationDays = 300;
-      const currentActiveHens = state.plans
+      const currentActiveHens = ownedPlansBefore
         .filter((p) => p.status === 'Active')
         .reduce((sum, p) => sum + p.quantity, 0);
       const remainingWalletBalance = activeBalance - totalCost;
@@ -3593,69 +4150,80 @@ export function FarmProvider({ children }: { children: React.ReactNode }) {
         timestamp,
       };
 
+      const newPlan: HenPlan = {
+        id: `plan-${now}`,
+        name: planName,
+        breed,
+        ownerUsername: sessionUsername,
+        purchasedDate: formatTodayLabel(),
+        quantity: cleanQty,
+        dailyEggRate: 1,
+        collectedEggs: cleanQty,
+        availableToSell: cleanQty,
+        totalDays: durationDays,
+        remainingDays: durationDays,
+        unitPrice,
+        status: 'Active',
+        lastAccrualAt: now,
+      };
+
+      const tx: FarmTransaction = {
+        id: `tx-${now}`,
+        type: 'purchase',
+        title: `Bought ${cleanQty} ${cleanQty === 1 ? breedLabel : breedPlural}`,
+        detail: `${newPlan.name} · Instant activation + ${cleanQty} starter ${cleanQty === 1 ? 'egg' : 'eggs'}`,
+        amountLabel: `-${formatRupees(totalCost)}`,
+        positive: false,
+        timestamp,
+        method: methodLabel,
+      };
+
+      const notif: FarmNotification = {
+        id: `notif-${now}`,
+        title: `New ${breedLabel} Activated!`,
+        body: `${cleanQty} ${cleanQty === 1 ? 'hen is' : 'hens are'} now active in ${isDesi ? 'Desi Farm' : 'Farmi Farm'} with ${cleanQty} instant starter ${cleanQty === 1 ? 'egg' : 'eggs'}.`,
+        time: 'Just now',
+        read: false,
+        targetScreen: 'my-farm',
+      };
+
+      pendingLocalPlansRef.current = [newPlan, ...pendingLocalPlansRef.current];
+      pendingLocalTransactionsRef.current = [tx, ...pendingLocalTransactionsRef.current];
+
       setState((prev) => {
-        const newPlan: HenPlan = {
-          id: `plan-${now}`,
-          name: planName,
-          breed,
-          purchasedDate: formatTodayLabel(),
-          quantity: cleanQty,
-          dailyEggRate: 1,
-          collectedEggs: cleanQty,
-          availableToSell: cleanQty,
-          totalDays: durationDays,
-          remainingDays: durationDays,
-          unitPrice,
-          status: 'Active',
-          lastAccrualAt: now,
-        };
-
-        const tx: FarmTransaction = {
-          id: `tx-${now}`,
-          type: 'purchase',
-          title: `Bought ${cleanQty} ${cleanQty === 1 ? breedLabel : breedPlural}`,
-          detail: `${newPlan.name} · Instant activation + ${cleanQty} starter ${cleanQty === 1 ? 'egg' : 'eggs'}`,
-          amountLabel: `-${formatRupees(totalCost)}`,
-          positive: false,
-          timestamp,
-          method: methodLabel,
-        };
-
-        const notif: FarmNotification = {
-          id: `notif-${now}`,
-          title: `New ${breedLabel} Activated!`,
-          body: `${cleanQty} ${cleanQty === 1 ? 'hen is' : 'hens are'} now active in ${isDesi ? 'Desi Farm' : 'Farmi Farm'} with ${cleanQty} instant starter ${cleanQty === 1 ? 'egg' : 'eggs'}.`,
-          time: 'Just now',
-          read: false,
-          targetScreen: 'my-farm',
-        };
-
-        const hadActive = prev.plans.some((p) => p.status === 'Active' && p.quantity > 0);
+        const hadActive = prev.plans.some(
+          (p) => isPlanOwnedBy(p, sessionUsername) && p.status === 'Active' && p.quantity > 0
+        );
         const walletPatch = updateActiveWalletBalance(
           prev,
           sessionUsername,
           getActiveWalletBalance(prev, sessionUsername) - totalCost
         );
+        const nextUsers = !isOwnerUsername(sessionUsername)
+          ? walletPatch.adminUsers.map((u) =>
+              u.username.trim().toLowerCase() === activeKey
+                ? { ...u, hens: (u.hens ?? 0) + cleanQty, walletUpdatedAt: now }
+                : u
+            )
+          : walletPatch.adminUsers;
         return {
           ...prev,
           ...walletPatch,
-          coopSecondsRemaining: hadActive ? prev.coopSecondsRemaining : 86400,
+          adminUsers: nextUsers,
+          coopSecondsRemaining: getSecondsUntilNextMorning(now),
           plans: [newPlan, ...prev.plans],
           transactions: [tx, ...prev.transactions],
           notifications: [notif, ...prev.notifications],
         };
       });
 
+      void persistHenPurchaseToCloud([newPlan], sessionUsername, totalCost, tx, notif, cleanQty);
+
       const msg = `Purchased ${cleanQty} ${cleanQty === 1 ? breedLabel : breedPlural}! Active instantly in My Farm.`;
       showToast(msg, 'success');
       return { ok: true, message: msg, receipt };
     },
-    [
-      openAuthPrompt,
-      sessionUsername,
-      showToast,
-      state,
-    ]
+    [openAuthPrompt, persistHenPurchaseToCloud, sessionUsername, showToast, state]
   );
 
   const buyBothHens = useCallback(
@@ -3716,86 +4284,112 @@ export function FarmProvider({ children }: { children: React.ReactNode }) {
       if (dQty > 0) parts.push(`${dQty} Desi ${dQty === 1 ? 'Hen' : 'Hens'}`);
       const comboLabel = parts.join(' + ');
 
+      const ownedPlansBefore = state.plans.filter((p) => isPlanOwnedBy(p, sessionUsername));
+      const newPlans: HenPlan[] = [];
+      if (dQty > 0) {
+        const desiPlanCount = ownedPlansBefore.filter((p) => p.breed === 'desi').length + 1;
+        newPlans.push({
+          id: `plan-desi-${now}`,
+          name: `DESI HEN #${desiPlanCount}`,
+          breed: 'desi',
+          ownerUsername: sessionUsername,
+          purchasedDate: todayLabel,
+          quantity: dQty,
+          dailyEggRate: 1,
+          collectedEggs: dQty,
+          availableToSell: dQty,
+          totalDays: durationDays,
+          remainingDays: durationDays,
+          unitPrice: state.desiHenUnitPrice,
+          status: 'Active',
+          lastAccrualAt: now,
+        });
+      }
+      if (fQty > 0) {
+        const farmiPlanCount =
+          ownedPlansBefore.filter((p) => (p.breed ?? 'farmi') === 'farmi').length + 1;
+        newPlans.push({
+          id: `plan-farmi-${now + 1}`,
+          name: `FARMI HEN #${farmiPlanCount}`,
+          breed: 'farmi',
+          ownerUsername: sessionUsername,
+          purchasedDate: todayLabel,
+          quantity: fQty,
+          dailyEggRate: 1,
+          collectedEggs: fQty,
+          availableToSell: fQty,
+          totalDays: durationDays,
+          remainingDays: durationDays,
+          unitPrice: state.henUnitPrice,
+          status: 'Active',
+          lastAccrualAt: now,
+        });
+      }
+
+      const tx: FarmTransaction = {
+        id: `tx-combo-${now}`,
+        type: 'purchase',
+        title: `Bought ${comboLabel}`,
+        detail: `Instant activation in My Farm · ${durationDays}-day plans`,
+        amountLabel: `-${formatRupees(totalCost)}`,
+        positive: false,
+        timestamp,
+        method: 'EggBazaar Wallet',
+      };
+
+      const notif: FarmNotification = {
+        id: `notif-combo-${now}`,
+        title: 'Hens Activated Instantly!',
+        body: `${comboLabel} are now active in your Farmi Farm & Desi Farm sections.`,
+        time: 'Just now',
+        read: false,
+        targetScreen: 'my-farm',
+      };
+
+      pendingLocalPlansRef.current = [...newPlans, ...pendingLocalPlansRef.current];
+      pendingLocalTransactionsRef.current = [tx, ...pendingLocalTransactionsRef.current];
+
       setState((prev) => {
-        const newPlans: HenPlan[] = [];
-        if (dQty > 0) {
-          const desiPlanCount = prev.plans.filter((p) => p.breed === 'desi').length + 1;
-          newPlans.push({
-            id: `plan-desi-${now}`,
-            name: `DESI HEN #${desiPlanCount}`,
-            breed: 'desi',
-            purchasedDate: todayLabel,
-            quantity: dQty,
-            dailyEggRate: 1,
-            collectedEggs: dQty,
-            availableToSell: dQty,
-            totalDays: durationDays,
-            remainingDays: durationDays,
-            unitPrice: prev.desiHenUnitPrice,
-            status: 'Active',
-            lastAccrualAt: now,
-          });
-        }
-        if (fQty > 0) {
-          const farmiPlanCount = prev.plans.filter((p) => (p.breed ?? 'farmi') === 'farmi').length + 1;
-          newPlans.push({
-            id: `plan-farmi-${now + 1}`,
-            name: `FARMI HEN #${farmiPlanCount}`,
-            breed: 'farmi',
-            purchasedDate: todayLabel,
-            quantity: fQty,
-            dailyEggRate: 1,
-            collectedEggs: fQty,
-            availableToSell: fQty,
-            totalDays: durationDays,
-            remainingDays: durationDays,
-            unitPrice: prev.henUnitPrice,
-            status: 'Active',
-            lastAccrualAt: now,
-          });
-        }
-
-        const tx: FarmTransaction = {
-          id: `tx-combo-${now}`,
-          type: 'purchase',
-          title: `Bought ${comboLabel}`,
-          detail: `Instant activation in My Farm · ${durationDays}-day plans`,
-          amountLabel: `-${formatRupees(totalCost)}`,
-          positive: false,
-          timestamp,
-          method: 'EggBazaar Wallet',
-        };
-
-        const notif: FarmNotification = {
-          id: `notif-combo-${now}`,
-          title: 'Hens Activated Instantly!',
-          body: `${comboLabel} are now active in your Farmi Farm & Desi Farm sections.`,
-          time: 'Just now',
-          read: false,
-          targetScreen: 'my-farm',
-        };
-
-        const hadActive = prev.plans.some((p) => p.status === 'Active' && p.quantity > 0);
+        const hadActive = prev.plans.some(
+          (p) => isPlanOwnedBy(p, sessionUsername) && p.status === 'Active' && p.quantity > 0
+        );
         const walletPatch = updateActiveWalletBalance(
           prev,
           sessionUsername,
           getActiveWalletBalance(prev, sessionUsername) - totalCost
         );
+        const nextUsers = !isOwnerUsername(sessionUsername)
+          ? walletPatch.adminUsers.map((u) =>
+              u.username.trim().toLowerCase() === activeKey
+                ? { ...u, hens: (u.hens ?? 0) + fQty + dQty, walletUpdatedAt: now }
+                : u
+            )
+          : walletPatch.adminUsers;
         return {
           ...prev,
           ...walletPatch,
-          coopSecondsRemaining: hadActive ? prev.coopSecondsRemaining : 86400,
+          adminUsers: nextUsers,
+          coopSecondsRemaining: getSecondsUntilNextMorning(now),
           plans: [...newPlans, ...prev.plans],
           transactions: [tx, ...prev.transactions],
           notifications: [notif, ...prev.notifications],
         };
       });
 
+      void persistHenPurchaseToCloud(
+        newPlans,
+        sessionUsername,
+        totalCost,
+        tx,
+        notif,
+        fQty + dQty
+      );
+
       const msg = `Purchased ${comboLabel}! Active instantly in My Farm.`;
       showToast(msg, 'success');
       return { ok: true, message: msg };
     },
-    [openAuthPrompt, sessionUsername, showToast, state]
+    [openAuthPrompt, persistHenPurchaseToCloud, sessionUsername, showToast, state]
   );
 
   const addPayoutAccount = useCallback(
@@ -3863,12 +4457,13 @@ export function FarmProvider({ children }: { children: React.ReactNode }) {
       const activeEggRate = isDesi ? state.desiEggRate : state.eggRate;
 
       const bonusEggsBefore = !isDesi ? getActiveBonusEggs(state, sessionUsername) : 0;
-      const planBreedEggs = state.plans
+      const ownedPlans = state.plans.filter((p) => isPlanOwnedBy(p, sessionUsername));
+      const planBreedEggs = ownedPlans
         .filter((p) => (p.breed ?? 'farmi') === breed)
         .reduce((sum, p) => sum + p.availableToSell, 0);
       const totalBreedEggsBefore = planBreedEggs + bonusEggsBefore;
       const totalEggsBefore =
-        state.plans.reduce((sum, p) => sum + p.availableToSell, 0) +
+        ownedPlans.reduce((sum, p) => sum + p.availableToSell, 0) +
         getActiveBonusEggs(state, sessionUsername);
 
       if (totalBreedEggsBefore <= 0) {
@@ -3926,9 +4521,10 @@ export function FarmProvider({ children }: { children: React.ReactNode }) {
       };
 
       setState((prev) => {
-        // Deduct eggs FIFO strictly from matching breed plans without needing a plan picker
+        // Deduct eggs FIFO strictly from owned matching breed plans without needing a plan picker
         let toDeduct = cleanQty;
         const updatedPlans = prev.plans.map((p) => {
+          if (!isPlanOwnedBy(p, sessionUsername)) return p;
           if (toDeduct <= 0 || p.availableToSell <= 0) return p;
           if ((p.breed ?? 'farmi') !== breed) return p;
           const take = Math.min(p.availableToSell, toDeduct);
@@ -4052,9 +4648,10 @@ export function FarmProvider({ children }: { children: React.ReactNode }) {
     const harvested = state.pendingEggs;
 
     setState((prev) => {
-      if (prev.plans.length === 0) return prev;
+      const targetIdx = prev.plans.findIndex((p) => isPlanOwnedBy(p, sessionUsername));
+      if (targetIdx < 0) return prev;
       const updatedPlans = prev.plans.map((plan, index) => {
-        if (index !== 0) return plan;
+        if (index !== targetIdx) return plan;
         return {
           ...plan,
           collectedEggs: plan.collectedEggs + harvested,
@@ -6571,7 +7168,8 @@ export function FarmProvider({ children }: { children: React.ReactNode }) {
   );
 
   const metrics = useMemo(() => {
-    const activePlans = state.plans.filter((p) => p.status === 'Active');
+    const ownedPlans = state.plans.filter((p) => isPlanOwnedBy(p, sessionUsername));
+    const activePlans = ownedPlans.filter((p) => p.status === 'Active');
     const totalActiveHens = activePlans.reduce((sum, p) => sum + p.quantity, 0);
     const farmiHensCount = activePlans
       .filter((p) => (p.breed ?? 'farmi') === 'farmi')
@@ -6591,16 +7189,16 @@ export function FarmProvider({ children }: { children: React.ReactNode }) {
     const dailyEggsTotal = farmiDailyEggs + desiDailyEggs;
     const activeBonusEggs = getActiveBonusEggs(state, sessionUsername);
     const totalEggsBalance =
-      state.plans.reduce((sum, p) => sum + p.availableToSell, 0) + activeBonusEggs;
+      ownedPlans.reduce((sum, p) => sum + p.availableToSell, 0) + activeBonusEggs;
     const farmiEggsBalance =
-      state.plans
+      ownedPlans
         .filter((p) => (p.breed ?? 'farmi') === 'farmi')
         .reduce((sum, p) => sum + p.availableToSell, 0) + activeBonusEggs;
-    const desiEggsBalance = state.plans
+    const desiEggsBalance = ownedPlans
       .filter((p) => p.breed === 'desi')
       .reduce((sum, p) => sum + p.availableToSell, 0);
-    const totalEggsCollected = state.plans.reduce((sum, p) => sum + p.collectedEggs, 0);
-    const totalHenInvestment = state.plans.reduce((sum, p) => sum + p.quantity * p.unitPrice, 0);
+    const totalEggsCollected = ownedPlans.reduce((sum, p) => sum + p.collectedEggs, 0);
+    const totalHenInvestment = ownedPlans.reduce((sum, p) => sum + p.quantity * p.unitPrice, 0);
     const activeKey = sessionUsername?.trim().toLowerCase() ?? '';
     const isOwnerSession = !activeKey || isOwnerUsername(activeKey);
     const matchingUserRow = !isOwnerSession
@@ -6662,7 +7260,13 @@ export function FarmProvider({ children }: { children: React.ReactNode }) {
   }, [state, sessionUsername]);
 
   const effectiveState = useMemo<FarmState>(() => {
-    if (!sessionUsername || isOwnerUsername(sessionUsername)) return state;
+    const ownedPlans = state.plans.filter((p) => isPlanOwnedBy(p, sessionUsername));
+    if (!sessionUsername || isOwnerUsername(sessionUsername)) {
+      return {
+        ...state,
+        plans: ownedPlans,
+      };
+    }
     const activeBalance = getActiveWalletBalance(state, sessionUsername);
     const key = sessionUsername.trim().toLowerCase();
     const userRow = state.adminUsers.find((u) => u.username.trim().toLowerCase() === key);
@@ -6670,6 +7274,7 @@ export function FarmProvider({ children }: { children: React.ReactNode }) {
     const realTeamRefs = state.adminUsers.filter((u) => cleanRefKey(u.referredBy) === key);
     return {
       ...state,
+      plans: ownedPlans,
       walletBalance: activeBalance,
       referrals: {
         ...state.referrals,

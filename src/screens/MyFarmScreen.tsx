@@ -151,7 +151,7 @@ export function MyFarmScreen({ onNavigate, onSelectBreedToBuy }: MyFarmScreenPro
             <div className="rounded-2xl bg-surface-container-lowest border border-outline/80 px-3.5 py-2.5 flex flex-col gap-1.5">
               <div className="flex flex-wrap items-center justify-between gap-2 text-xs font-bold">
                 <span className="text-on-surface">
-                  Auto Daily: <strong className="text-primary">+{dailyEggsTotal} {dailyEggsTotal === 1 ? 'Egg' : 'Eggs'}</strong>{' '}
+                  Daily (6:00 AM PKT): <strong className="text-primary">+{dailyEggsTotal} {dailyEggsTotal === 1 ? 'Egg' : 'Eggs'}</strong>{' '}
                   <span className="text-on-surface-variant">({formatRupees(dailyEggValueTotal)}/day)</span>
                 </span>
                 <span className="font-mono text-primary tabular-nums">

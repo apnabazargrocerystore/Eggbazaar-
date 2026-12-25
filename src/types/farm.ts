@@ -81,6 +81,7 @@ export interface HenPlan {
   id: string;
   name: string;
   breed?: HenBreed;
+  ownerUsername?: string;
   purchasedDate: string;
   quantity: number;
   dailyEggRate: number;

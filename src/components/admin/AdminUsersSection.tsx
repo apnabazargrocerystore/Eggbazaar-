@@ -197,6 +197,13 @@ export function AdminUsersSection({ canEditMoney, canBan, onConfirm, onViewAsUse
       const directMatches = state.adminUsers.filter(
         (x) => (x.referredBy ?? '').trim().replace(/^@/, '').toLowerCase() === uname
       ).length;
+      const ownedActiveHens = state.plans
+        .filter(
+          (p) =>
+            p.status === 'Active' &&
+            (p.ownerUsername ?? '').trim().replace(/^@/, '').toLowerCase() === uname
+        )
+        .reduce((sum, p) => sum + p.quantity, 0);
       return {
         id: u.id,
         isCurrentUser: false,
@@ -207,7 +214,7 @@ export function AdminUsersSection({ canEditMoney, canBan, onConfirm, onViewAsUse
         accountNumber: u.accountNumber ?? u.phone,
         joinedDate: u.joinedDate,
         referredBy: u.referredBy,
-        hens: u.hens,
+        hens: Math.max(u.hens ?? 0, ownedActiveHens),
         eggsCollected: u.eggsCollected,
         eggsSold: u.eggsSold,
         walletBalance: u.walletBalance,
