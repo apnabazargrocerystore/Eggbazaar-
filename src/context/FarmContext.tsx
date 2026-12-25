@@ -127,6 +127,8 @@ interface SellResult {
 interface AuthResult {
   ok: boolean;
   message: string;
+  needsPasswordRestore?: boolean;
+  restoreUsername?: string;
 }
 
 interface SignUpPayload {
@@ -166,10 +168,17 @@ interface FarmContextValue {
   finishSplash: () => void;
   completeOnboarding: (nextStage?: 'login' | 'signup') => void;
   replayIntro: () => void;
-  login: (identifier: string, password: string) => AuthResult;
+  login: (identifier: string, password: string) => Promise<AuthResult>;
+  restoreMissingAccountLogin: (payload: {
+    username: string;
+    email: string;
+    phone: string;
+    newPassword: string;
+  }) => Promise<AuthResult>;
   signUp: (payload: SignUpPayload) => AuthResult;
   pendingReferralCode: string;
   clearPendingReferralCode: () => void;
+  refreshCloudData: () => Promise<{ users: number; error?: string }>;
   isUsernameTaken: (username: string) => boolean;
   logout: () => void;
   totalActiveHens: number;
@@ -1016,7 +1025,8 @@ export function FarmProvider({ children }: { children: React.ReactNode }) {
   const isCloudAccountsIncomingRef = useRef(false);
   const lastCloudStateFingerprintRef = useRef<string>('');
   const lastCloudAccountsFingerprintRef = useRef<string>('');
-  const cloudReadyRef = useRef(false);
+  const stateCloudReadyRef = useRef(false);
+  const accountsCloudReadyRef = useRef(false);
   const pendingDirtyStateRef = useRef(false);
   const pendingDirtyAccountsRef = useRef(false);
   const pendingLocalAccountsRef = useRef<LocalAccount[]>([]);
@@ -1164,6 +1174,139 @@ export function FarmProvider({ children }: { children: React.ReactNode }) {
     []
   );
 
+  const refreshCloudData = useCallback(async (): Promise<{ users: number; error?: string }> => {
+    try {
+      const accountsDocRef = doc(db, 'accounts', 'registry');
+      const stateDocRef = doc(db, 'app_state', 'global');
+
+      // Flush any unsent local signups before reading
+      if (pendingLocalAccountsRef.current.length > 0 && pendingLocalUsersRef.current.length > 0) {
+        const queuedAccs = [...pendingLocalAccountsRef.current];
+        for (const acc of queuedAccs) {
+          const usr = pendingLocalUsersRef.current.find(
+            (u) => u.username.trim().toLowerCase() === acc.username.trim().toLowerCase()
+          );
+          const al =
+            pendingLocalAlertsRef.current.find(
+              (a) => (a.username ?? '').trim().toLowerCase() === acc.username.trim().toLowerCase()
+            ) ?? {
+              id: `alert-usr-${acc.username}-${Date.now()}`,
+              kind: 'new_user' as const,
+              title: 'New Verified User Joined',
+              detail: `${acc.displayName} (@${acc.username}) · ${acc.phone} · ${acc.email} · Ref @${acc.referredBy}`,
+              username: acc.username,
+              targetPage: 'users' as const,
+              read: false,
+              timestamp: formatNowTimestamp(),
+            };
+          if (usr) {
+            await persistNewSignupToCloud(acc, usr, al);
+          }
+        }
+      }
+
+      const [accSnap, stSnap] = await Promise.all([
+        getDoc(accountsDocRef),
+        getDoc(stateDocRef),
+      ]);
+
+      let mergedAccs = accountsRef.current;
+      if (accSnap.exists()) {
+        accountsCloudReadyRef.current = true;
+        const remoteList = (accSnap.data() as { list?: LocalAccount[] })?.list;
+        if (Array.isArray(remoteList)) {
+          mergedAccs = mergeAccountLists(
+            [...pendingLocalAccountsRef.current, ...accountsRef.current],
+            remoteList
+          );
+          accountsRef.current = mergedAccs;
+          isExternalAccountsSyncRef.current = true;
+          isCloudAccountsIncomingRef.current = true;
+          lastCloudAccountsFingerprintRef.current = JSON.stringify(ensureOwnerAccount(remoteList));
+          setAccounts(mergedAccs);
+        }
+      }
+
+      let totalRealUsers = 0;
+      if (stSnap.exists()) {
+        stateCloudReadyRef.current = true;
+        const rawPayload = (stSnap.data() as { payload?: FarmState })?.payload;
+        if (rawPayload && Array.isArray(rawPayload.plans)) {
+          const cleanNext = sanitizeFarmState(rawPayload);
+          const mergedUsers = mergeAdminUsers(
+            cleanNext.adminUsers,
+            [...pendingLocalUsersRef.current],
+            mergedAccs
+          );
+          totalRealUsers = mergedUsers.length;
+          isExternalStateSyncRef.current = true;
+          isCloudStateIncomingRef.current = true;
+          setState((prev) => {
+            const finalUsers = mergeAdminUsers(
+              cleanNext.adminUsers,
+              [...pendingLocalUsersRef.current, ...prev.adminUsers],
+              mergedAccs
+            );
+            totalRealUsers = finalUsers.length;
+            const activeUname = sessionUsernameRef.current;
+            const activeAcc = activeUname
+              ? mergedAccs.find(
+                  (a) => a.username.trim().toLowerCase() === activeUname.trim().toLowerCase()
+                )
+              : null;
+            return {
+              ...cleanNext,
+              profile: activeAcc
+                ? {
+                    ...cleanNext.profile,
+                    username: activeAcc.username,
+                    displayName: activeAcc.displayName,
+                    email: activeAcc.email,
+                    phone: activeAcc.phone,
+                    referredBy: activeAcc.referredBy,
+                    joinedDate: activeAcc.joinedDate,
+                  }
+                : cleanNext.profile,
+              referrals: activeAcc
+                ? {
+                    ...cleanNext.referrals,
+                    inviteUrl: buildReferralInviteUrl(activeAcc.username),
+                  }
+                : cleanNext.referrals,
+              adminUsers: finalUsers,
+              coopSecondsRemaining: prev.coopSecondsRemaining,
+            };
+          });
+        }
+      } else {
+        setState((prev) => {
+          const finalUsers = mergeAdminUsers(
+            prev.adminUsers,
+            pendingLocalUsersRef.current,
+            mergedAccs
+          );
+          totalRealUsers = finalUsers.length;
+          return { ...prev, adminUsers: finalUsers };
+        });
+      }
+
+      return { users: totalRealUsers };
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : String(error);
+      logFirestoreSyncError(error, OperationType.GET, 'app_state/global');
+      return { users: 0, error: msg };
+    }
+  }, [persistNewSignupToCloud]);
+
+  // Retry syncing queued signups automatically whenever the browser comes back online
+  useEffect(() => {
+    const onOnline = () => {
+      void refreshCloudData();
+    };
+    window.addEventListener('online', onOnline);
+    return () => window.removeEventListener('online', onOnline);
+  }, [refreshCloudData]);
+
   // Connect to owner's Firebase Firestore (eggbazar-4bf04) for real-time cross-device sync
   useEffect(() => {
     void testFirestoreConnection();
@@ -1174,7 +1317,7 @@ export function FarmProvider({ children }: { children: React.ReactNode }) {
     const unsubState = onSnapshot(
       stateDocRef,
       (snap) => {
-        cloudReadyRef.current = true;
+        stateCloudReadyRef.current = true;
         if (!snap.exists()) {
           if (pendingDirtyStateRef.current) {
             pendingDirtyStateRef.current = false;
@@ -1286,7 +1429,7 @@ export function FarmProvider({ children }: { children: React.ReactNode }) {
     const unsubAccounts = onSnapshot(
       accountsDocRef,
       (snap) => {
-        cloudReadyRef.current = true;
+        accountsCloudReadyRef.current = true;
         if (!snap.exists()) {
           if (pendingDirtyAccountsRef.current) {
             pendingDirtyAccountsRef.current = false;
@@ -1447,21 +1590,69 @@ export function FarmProvider({ children }: { children: React.ReactNode }) {
     if (fp === lastCloudStateFingerprintRef.current) return;
 
     const timer = window.setTimeout(() => {
-      if (!cloudReadyRef.current) {
+      if (!stateCloudReadyRef.current) {
         pendingDirtyStateRef.current = true;
         return;
       }
       pendingDirtyStateRef.current = false;
-      lastCloudStateFingerprintRef.current = fp;
-      const cleaned = stripUndefinedDeep(persistable);
-      setDoc(
-        doc(db, 'app_state', 'global'),
-        { payload: cleaned, updatedAt: Date.now() },
-        { merge: true }
-      ).catch((error) => {
-        pendingDirtyStateRef.current = true;
-        logFirestoreSyncError(error, OperationType.WRITE, 'app_state/global');
-      });
+      const stateDocRef = doc(db, 'app_state', 'global');
+      const cleanedLocal = stripUndefinedDeep(persistable);
+      void (async () => {
+        try {
+          await runTransaction(db, async (tx) => {
+            const snap = await tx.get(stateDocRef);
+            const remotePayload = snap.exists()
+              ? ((snap.data() as { payload?: FarmState })?.payload ?? null)
+              : null;
+            const mergedUsers = remotePayload
+              ? mergeAdminUsers(
+                  cleanedLocal.adminUsers ?? [],
+                  [...pendingLocalUsersRef.current, ...(remotePayload.adminUsers ?? [])],
+                  accountsRef.current
+                )
+              : cleanedLocal.adminUsers ?? [];
+            const remoteAlerts = Array.isArray(remotePayload?.adminLiveAlerts)
+              ? remotePayload!.adminLiveAlerts
+              : [];
+            const alertIds = new Set((cleanedLocal.adminLiveAlerts ?? []).map((a) => a.id));
+            const mergedAlerts = [
+              ...(cleanedLocal.adminLiveAlerts ?? []),
+              ...remoteAlerts.filter((a) => !alertIds.has(a.id)),
+            ].slice(0, 50);
+            const finalPayload = stripUndefinedDeep({
+              ...cleanedLocal,
+              adminUsers: mergedUsers,
+              adminLiveAlerts: mergedAlerts,
+            });
+            lastCloudStateFingerprintRef.current = JSON.stringify(finalPayload);
+            tx.set(stateDocRef, { payload: finalPayload, updatedAt: Date.now() }, { merge: true });
+          });
+        } catch {
+          try {
+            const snap = await getDoc(stateDocRef).catch(() => null);
+            const remotePayload =
+              snap && snap.exists()
+                ? ((snap.data() as { payload?: FarmState })?.payload ?? null)
+                : null;
+            const mergedUsers = remotePayload
+              ? mergeAdminUsers(
+                  cleanedLocal.adminUsers ?? [],
+                  [...pendingLocalUsersRef.current, ...(remotePayload.adminUsers ?? [])],
+                  accountsRef.current
+                )
+              : cleanedLocal.adminUsers ?? [];
+            const finalPayload = stripUndefinedDeep({
+              ...cleanedLocal,
+              adminUsers: mergedUsers,
+            });
+            lastCloudStateFingerprintRef.current = JSON.stringify(finalPayload);
+            await setDoc(stateDocRef, { payload: finalPayload, updatedAt: Date.now() }, { merge: true });
+          } catch (error) {
+            pendingDirtyStateRef.current = true;
+            logFirestoreSyncError(error, OperationType.WRITE, 'app_state/global');
+          }
+        }
+      })();
     }, 1200);
 
     return () => window.clearTimeout(timer);
@@ -1490,21 +1681,43 @@ export function FarmProvider({ children }: { children: React.ReactNode }) {
     if (fp === lastCloudAccountsFingerprintRef.current) return;
 
     const timer = window.setTimeout(() => {
-      if (!cloudReadyRef.current) {
+      if (!accountsCloudReadyRef.current) {
         pendingDirtyAccountsRef.current = true;
         return;
       }
       pendingDirtyAccountsRef.current = false;
-      lastCloudAccountsFingerprintRef.current = fp;
-      const cleaned = stripUndefinedDeep(accounts);
-      setDoc(
-        doc(db, 'accounts', 'registry'),
-        { list: cleaned, updatedAt: Date.now() },
-        { merge: true }
-      ).catch((error) => {
-        pendingDirtyAccountsRef.current = true;
-        logFirestoreSyncError(error, OperationType.WRITE, 'accounts/registry');
-      });
+      const accountsDocRef = doc(db, 'accounts', 'registry');
+      void (async () => {
+        try {
+          await runTransaction(db, async (tx) => {
+            const snap = await tx.get(accountsDocRef);
+            const existing = snap.exists()
+              ? ((snap.data() as { list?: LocalAccount[] })?.list ?? [])
+              : [];
+            const merged = stripUndefinedDeep(
+              mergeAccountLists([...pendingLocalAccountsRef.current, ...accounts], existing)
+            );
+            lastCloudAccountsFingerprintRef.current = JSON.stringify(merged);
+            tx.set(accountsDocRef, { list: merged, updatedAt: Date.now() }, { merge: true });
+          });
+        } catch {
+          try {
+            const snap = await getDoc(accountsDocRef).catch(() => null);
+            const existing =
+              snap && snap.exists()
+                ? ((snap.data() as { list?: LocalAccount[] })?.list ?? [])
+                : [];
+            const merged = stripUndefinedDeep(
+              mergeAccountLists([...pendingLocalAccountsRef.current, ...accounts], existing)
+            );
+            lastCloudAccountsFingerprintRef.current = JSON.stringify(merged);
+            await setDoc(accountsDocRef, { list: merged, updatedAt: Date.now() }, { merge: true });
+          } catch (error) {
+            pendingDirtyAccountsRef.current = true;
+            logFirestoreSyncError(error, OperationType.WRITE, 'accounts/registry');
+          }
+        }
+      })();
     }, 800);
 
     return () => window.clearTimeout(timer);
@@ -1671,7 +1884,7 @@ export function FarmProvider({ children }: { children: React.ReactNode }) {
   );
 
   const login = useCallback(
-    (identifier: string, password: string): AuthResult => {
+    async (identifier: string, password: string): Promise<AuthResult> => {
       const now = Date.now();
       if (loginAttemptsRef.current.lockUntil > now) {
         const secs = Math.ceil((loginAttemptsRef.current.lockUntil - now) / 1000);
@@ -1704,20 +1917,81 @@ export function FarmProvider({ children }: { children: React.ReactNode }) {
         return { ok: false, message: 'Please enter your valid account password.' };
       }
 
-      const searchableAccounts = accounts.some(
-        (a) => a.username.toLowerCase() === OWNER_ADMIN_ACCOUNT.username.toLowerCase()
-      )
-        ? accounts
-        : [OWNER_ADMIN_ACCOUNT, ...accounts];
+      const matchAccount = (list: LocalAccount[]) =>
+        list.find((acc) => {
+          const accPhone = normalizePhoneDigits(acc.phone ?? '');
+          return (
+            acc.username.toLowerCase() === cleanId ||
+            acc.email.toLowerCase() === cleanId ||
+            (cleanDigits.length === 11 && accPhone === cleanDigits)
+          );
+        });
 
-      const found = searchableAccounts.find((acc) => {
-        const accPhone = normalizePhoneDigits(acc.phone ?? '');
-        return (
-          acc.username.toLowerCase() === cleanId ||
-          acc.email.toLowerCase() === cleanId ||
-          (cleanDigits.length === 11 && accPhone === cleanDigits)
-        );
-      });
+      let currentList = ensureOwnerAccount(
+        mergeAccountLists(pendingLocalAccountsRef.current, accountsRef.current)
+      );
+      let found = matchAccount(currentList);
+
+      // If not found locally, check live Firestore accounts/registry before failing
+      if (!found) {
+        try {
+          const accSnap = await getDoc(doc(db, 'accounts', 'registry'));
+          if (accSnap.exists()) {
+            accountsCloudReadyRef.current = true;
+            const remoteList = (accSnap.data() as { list?: LocalAccount[] })?.list;
+            if (Array.isArray(remoteList)) {
+              currentList = mergeAccountLists(currentList, remoteList);
+              accountsRef.current = currentList;
+              isExternalAccountsSyncRef.current = true;
+              isCloudAccountsIncomingRef.current = true;
+              setAccounts(currentList);
+              found = matchAccount(currentList);
+            }
+          }
+        } catch {
+          // Proceed to orphan/credential check gracefully
+        }
+      }
+
+      // Check if user profile exists in adminUsers but password record is missing from accounts/registry
+      if (!found) {
+        const matchOrphan = (users: AdminDirectoryUser[]) =>
+          users.find((u) => {
+            const uPhone = normalizePhoneDigits(u.phone ?? '');
+            return (
+              u.username.trim().toLowerCase() === cleanId ||
+              u.email.trim().toLowerCase() === cleanId ||
+              (cleanDigits.length === 11 && uPhone === cleanDigits)
+            );
+          });
+
+        let orphan = matchOrphan(state.adminUsers);
+        if (!orphan) {
+          try {
+            const stSnap = await getDoc(doc(db, 'app_state', 'global'));
+            if (stSnap.exists()) {
+              const rawPayload = (stSnap.data() as { payload?: FarmState })?.payload;
+              if (rawPayload && Array.isArray(rawPayload.adminUsers)) {
+                orphan = matchOrphan(rawPayload.adminUsers);
+              }
+            }
+          } catch {
+            // Ignore
+          }
+        }
+        if (
+          orphan &&
+          orphan.username.trim().toLowerCase() !== OWNER_ADMIN_ACCOUNT.username.toLowerCase()
+        ) {
+          return {
+            ok: false,
+            needsPasswordRestore: true,
+            restoreUsername: orphan.username,
+            message:
+              'Your account exists in EggBazaar, but its password record was cleared during an earlier sync glitch. Verify your username, @gmail.com email, and 11-digit phone below to set your password and log in.',
+          };
+        }
+      }
 
       if (!found || found.passwordHash !== encodeLocalPass(password)) {
         loginAttemptsRef.current.count += 1;
@@ -1739,23 +2013,23 @@ export function FarmProvider({ children }: { children: React.ReactNode }) {
       loginAttemptsRef.current = { count: 0, lockUntil: 0 };
 
       const loggingInAsAdmin = state.adminAccounts.some(
-        (adm) => adm.active && adm.email.trim().toLowerCase() === found.email.trim().toLowerCase()
+        (adm) => adm.active && adm.email.trim().toLowerCase() === found!.email.trim().toLowerCase()
       );
 
       setState((prev) => ({
         ...prev,
         profile: {
           ...prev.profile,
-          username: found.username,
-          displayName: found.displayName,
-          email: found.email,
-          phone: found.phone,
-          referredBy: found.referredBy,
-          joinedDate: found.joinedDate,
+          username: found!.username,
+          displayName: found!.displayName,
+          email: found!.email,
+          phone: found!.phone,
+          referredBy: found!.referredBy,
+          joinedDate: found!.joinedDate,
         },
         referrals: {
           ...prev.referrals,
-          inviteUrl: buildReferralInviteUrl(found.username),
+          inviteUrl: buildReferralInviteUrl(found!.username),
         },
       }));
       setSessionUsername(found.username);
@@ -1771,7 +2045,177 @@ export function FarmProvider({ children }: { children: React.ReactNode }) {
       );
       return { ok: true, message: 'Signed in successfully.' };
     },
-    [accounts, showToast, state.adminAccounts]
+    [showToast, state.adminAccounts, state.adminUsers]
+  );
+
+  const restoreMissingAccountLogin = useCallback(
+    async (payload: {
+      username: string;
+      email: string;
+      phone: string;
+      newPassword: string;
+    }): Promise<AuthResult> => {
+      const cleanUsername = payload.username.trim().replace(/^@/, '').toLowerCase();
+      const cleanEmail = payload.email.trim().toLowerCase();
+      const cleanDigits = normalizePhoneDigits(payload.phone);
+      const pw = payload.newPassword;
+
+      if (!cleanUsername || !cleanEmail || cleanDigits.length !== 11) {
+        return {
+          ok: false,
+          message: 'Please enter your exact registered username, @gmail.com email, and 11-digit mobile number.',
+        };
+      }
+      if (
+        cleanUsername === OWNER_ADMIN_ACCOUNT.username.toLowerCase() ||
+        cleanEmail === OWNER_ADMIN_ACCOUNT.email.toLowerCase()
+      ) {
+        return {
+          ok: false,
+          message: 'Owner admin account cannot use this restore option.',
+        };
+      }
+
+      const hasMinLen = pw.length >= 8;
+      const hasUpper = /[A-Z]/.test(pw);
+      const hasLower = /[a-z]/.test(pw);
+      const hasNumber = /\d/.test(pw);
+      const hasSymbol = /[^A-Za-z0-9]/.test(pw);
+      if (!hasMinLen || !hasUpper || !hasLower || !hasNumber || !hasSymbol) {
+        return {
+          ok: false,
+          message:
+            'Weak password! Use at least 8 characters with uppercase (A-Z), lowercase (a-z), a number (0-9), and a symbol (@#$%!).',
+        };
+      }
+
+      const accountsDocRef = doc(db, 'accounts', 'registry');
+      const stateDocRef = doc(db, 'app_state', 'global');
+      let remoteAccounts: LocalAccount[] = [];
+      let directoryUsers: AdminDirectoryUser[] = [...state.adminUsers];
+
+      try {
+        const [accSnap, stSnap] = await Promise.all([
+          getDoc(accountsDocRef),
+          getDoc(stateDocRef),
+        ]);
+        if (accSnap.exists()) {
+          const list = (accSnap.data() as { list?: LocalAccount[] })?.list;
+          if (Array.isArray(list)) remoteAccounts = list;
+        }
+        if (stSnap.exists()) {
+          const rawPayload = (stSnap.data() as { payload?: FarmState })?.payload;
+          if (rawPayload && Array.isArray(rawPayload.adminUsers)) {
+            directoryUsers = mergeAdminUsers(rawPayload.adminUsers, directoryUsers, remoteAccounts);
+          }
+        }
+      } catch {
+        // Fallback to local state if temporarily offline
+      }
+
+      const existingKnown = mergeAccountLists(accountsRef.current, remoteAccounts);
+      const alreadyHasAuth = existingKnown.some(
+        (a) =>
+          a.username.trim().toLowerCase() === cleanUsername ||
+          a.email.trim().toLowerCase() === cleanEmail ||
+          (cleanDigits.length === 11 && normalizePhoneDigits(a.phone ?? '') === cleanDigits)
+      );
+      if (alreadyHasAuth) {
+        return {
+          ok: false,
+          message: 'This account already has a saved password. Please log in normally using your password.',
+        };
+      }
+
+      const orphan = directoryUsers.find(
+        (u) =>
+          u.username.trim().toLowerCase() === cleanUsername &&
+          u.email.trim().toLowerCase() === cleanEmail &&
+          normalizePhoneDigits(u.phone ?? '') === cleanDigits
+      );
+      if (!orphan) {
+        return {
+          ok: false,
+          message:
+            'Details did not match your registered profile. Check your exact username, @gmail.com email, and 11-digit phone number.',
+        };
+      }
+
+      const restoredAccount: LocalAccount = {
+        username: orphan.username.trim().toLowerCase(),
+        displayName: orphan.displayName,
+        email: orphan.email.trim().toLowerCase(),
+        phone: normalizePhoneDigits(orphan.phone),
+        passwordHash: encodeLocalPass(pw),
+        referredBy: pickPreferredReferrer(orphan.referredBy, 'eggbazaar_official'),
+        joinedDate: orphan.joinedDate || formatTodayLabel(),
+      };
+
+      pendingLocalAccountsRef.current = [
+        restoredAccount,
+        ...pendingLocalAccountsRef.current.filter(
+          (a) => a.username.toLowerCase() !== restoredAccount.username
+        ),
+      ];
+
+      const merged = mergeAccountLists([restoredAccount], existingKnown);
+      accountsRef.current = merged;
+      setAccounts(merged);
+
+      try {
+        await runTransaction(db, async (tx) => {
+          const snap = await tx.get(accountsDocRef);
+          const cur = snap.exists()
+            ? ((snap.data() as { list?: LocalAccount[] })?.list ?? [])
+            : [];
+          const nextList = stripUndefinedDeep(mergeAccountLists([restoredAccount], cur));
+          lastCloudAccountsFingerprintRef.current = JSON.stringify(nextList);
+          tx.set(accountsDocRef, { list: nextList, updatedAt: Date.now() }, { merge: true });
+        });
+        pendingLocalAccountsRef.current = pendingLocalAccountsRef.current.filter(
+          (a) => a.username.toLowerCase() !== restoredAccount.username
+        );
+      } catch {
+        try {
+          await setDoc(
+            accountsDocRef,
+            { list: stripUndefinedDeep(merged), updatedAt: Date.now() },
+            { merge: true }
+          );
+          pendingLocalAccountsRef.current = pendingLocalAccountsRef.current.filter(
+            (a) => a.username.toLowerCase() !== restoredAccount.username
+          );
+        } catch (error) {
+          logFirestoreSyncError(error, OperationType.WRITE, 'accounts/registry');
+        }
+      }
+
+      setState((prev) => ({
+        ...prev,
+        profile: {
+          ...prev.profile,
+          username: restoredAccount.username,
+          displayName: restoredAccount.displayName,
+          email: restoredAccount.email,
+          phone: restoredAccount.phone,
+          referredBy: restoredAccount.referredBy,
+          joinedDate: restoredAccount.joinedDate,
+        },
+        referrals: {
+          ...prev.referrals,
+          inviteUrl: buildReferralInviteUrl(restoredAccount.username),
+        },
+      }));
+      loginAttemptsRef.current = { count: 0, lockUntil: 0 };
+      setSessionUsername(restoredAccount.username);
+      setHasCompletedOnboarding(true);
+      setAuthPrompt(null);
+      setAdminRedirectPending(false);
+      setAuthStage('app');
+      showToast(`Account restored! Welcome back, ${restoredAccount.displayName}!`, 'success');
+      return { ok: true, message: 'Account restored and signed in.' };
+    },
+    [showToast, state.adminUsers]
   );
 
   const signUp = useCallback(
@@ -1782,7 +2226,15 @@ export function FarmProvider({ children }: { children: React.ReactNode }) {
       const email = payload.email.trim().toLowerCase();
       const phoneDigits = normalizePhoneDigits(payload.phone);
       const password = payload.password;
-      const normalizedInputRef = normalizeReferralCode(payload.referralCode || pendingReferralCode);
+      let storedRef = '';
+      try {
+        storedRef = localStorage.getItem(PENDING_REF_KEY) || '';
+      } catch {
+        // Ignore
+      }
+      const normalizedInputRef = normalizeReferralCode(
+        payload.referralCode || pendingReferralCode || storedRef || extractReferralCodeFromUrl()
+      );
       const referredBy =
         normalizedInputRef && normalizedInputRef !== username
           ? normalizedInputRef
@@ -1839,11 +2291,18 @@ export function FarmProvider({ children }: { children: React.ReactNode }) {
           message: 'Username must be 4–20 characters using only lowercase letters, numbers, or underscore (_).',
         };
       }
-      const usernameTaken =
+      const usernameInAccounts =
         username === OWNER_ADMIN_ACCOUNT.username.toLowerCase() ||
-        accounts.some((a) => a.username.toLowerCase() === username) ||
-        state.adminUsers.some((u) => u.username.toLowerCase() === username);
-      if (usernameTaken) {
+        accounts.some((a) => a.username.toLowerCase() === username);
+      const usernameInDirOnly =
+        !usernameInAccounts && state.adminUsers.some((u) => u.username.toLowerCase() === username);
+      if (usernameInDirOnly) {
+        return {
+          ok: false,
+          message: `Your account "@${username}" is already registered! Tap Log In to restore your password and sign in.`,
+        };
+      }
+      if (usernameInAccounts) {
         return {
           ok: false,
           message: `Username "@${username}" is already taken by another user! Choose a different unique username.`,
@@ -1859,10 +2318,18 @@ export function FarmProvider({ children }: { children: React.ReactNode }) {
             'Invalid mobile number! Enter your real 11-digit Pakistani mobile number starting with 03 (e.g. 03001234567). This wrong number is now blocked.',
         };
       }
-      const phoneExists =
-        accounts.some((a) => normalizePhoneDigits(a.phone ?? '') === phoneDigits) ||
+      const phoneInAccounts = accounts.some((a) => normalizePhoneDigits(a.phone ?? '') === phoneDigits);
+      const phoneInDirOnly =
+        !phoneInAccounts &&
         state.adminUsers.some((u) => normalizePhoneDigits(u.phone ?? '') === phoneDigits);
-      if (phoneExists) {
+      if (phoneInDirOnly) {
+        return {
+          ok: false,
+          message:
+            'This mobile number already has an account! Tap Log In to restore your password and access your existing account.',
+        };
+      }
+      if (phoneInAccounts) {
         return {
           ok: false,
           message: 'An account is already registered with this 11-digit mobile number.',
@@ -1878,11 +2345,19 @@ export function FarmProvider({ children }: { children: React.ReactNode }) {
             'Invalid email! Only a real, valid @gmail.com address is accepted. This invalid email is now blocked.',
         };
       }
-      const emailExists =
+      const emailInAccounts =
         email === OWNER_ADMIN_ACCOUNT.email.toLowerCase() ||
-        accounts.some((a) => a.email.toLowerCase() === email) ||
-        state.adminUsers.some((u) => u.email.toLowerCase() === email);
-      if (emailExists) {
+        accounts.some((a) => a.email.toLowerCase() === email);
+      const emailInDirOnly =
+        !emailInAccounts && state.adminUsers.some((u) => u.email.toLowerCase() === email);
+      if (emailInDirOnly) {
+        return {
+          ok: false,
+          message:
+            'This @gmail.com email already has an account! Tap Log In to restore your password and access your existing account.',
+        };
+      }
+      if (emailInAccounts) {
         return {
           ok: false,
           message: 'An account is already registered with this @gmail.com address.',
@@ -5034,9 +5509,11 @@ export function FarmProvider({ children }: { children: React.ReactNode }) {
       completeOnboarding,
       replayIntro,
       login,
+      restoreMissingAccountLogin,
       signUp,
       pendingReferralCode,
       clearPendingReferralCode,
+      refreshCloudData,
       isUsernameTaken,
       logout,
       ...metrics,
@@ -5119,9 +5596,11 @@ export function FarmProvider({ children }: { children: React.ReactNode }) {
       completeOnboarding,
       replayIntro,
       login,
+      restoreMissingAccountLogin,
       signUp,
       pendingReferralCode,
       clearPendingReferralCode,
+      refreshCloudData,
       isUsernameTaken,
       logout,
       metrics,

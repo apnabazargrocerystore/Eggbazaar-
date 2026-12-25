@@ -8,6 +8,7 @@ import {
   Egg,
   Gift,
   Lock,
+  RefreshCw,
   Share2,
   Sparkles,
   Users,
@@ -22,8 +23,20 @@ interface TeamRewardsScreenProps {
 }
 
 export function TeamRewardsScreen({ onNavigate }: TeamRewardsScreenProps) {
-  const { state, isAuthenticated, showToast, claimReferralRewards } = useFarm();
+  const { state, isAuthenticated, showToast, claimReferralRewards, refreshCloudData } = useFarm();
   const [copied, setCopied] = useState(false);
+  const [syncingRefs, setSyncingRefs] = useState(false);
+
+  const handleRefreshReferrals = async () => {
+    setSyncingRefs(true);
+    const res = await refreshCloudData();
+    setSyncingRefs(false);
+    if (res.error) {
+      showToast('Could not sync referrals right now. Please check your internet.', 'error');
+    } else {
+      showToast('Referrals synced with live database!', 'success');
+    }
+  };
 
   const eggsPerReferral = state.adminSettings.eggsPerReferral ?? 1;
   const refsForFarmiHen = state.adminSettings.refsForFarmiHen ?? 30;
@@ -539,11 +552,23 @@ export function TeamRewardsScreen({ onNavigate }: TeamRewardsScreenProps) {
         {/* RIGHT COLUMN: Invited Team Members */}
         <section aria-label="Invited Team Members" className="lg:col-span-5">
           <article className="rounded-[28px] pinkcoop-card p-4 sm:p-5 flex flex-col gap-3">
-            <div className="flex items-center justify-between pb-2 border-b border-outline">
+            <div className="flex items-center justify-between gap-2 pb-2 border-b border-outline">
               <h2 className="font-headline text-xl font-bold text-on-surface">Recent Team</h2>
-              <span className="text-xs font-bold text-on-surface-variant tabular-nums">
-                {realTeamMembers.length} joined
-              </span>
+              <div className="flex items-center gap-2">
+                <span className="text-xs font-bold text-on-surface-variant tabular-nums">
+                  {realTeamMembers.length} joined
+                </span>
+                <button
+                  type="button"
+                  onClick={handleRefreshReferrals}
+                  disabled={syncingRefs}
+                  aria-label="Refresh referrals"
+                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-surface-container-low border border-outline text-[11px] font-bold text-primary hover:bg-surface-container-high transition disabled:opacity-60"
+                >
+                  <RefreshCw className={`w-3 h-3 ${syncingRefs ? 'animate-spin' : ''}`} aria-hidden="true" />
+                  Refresh
+                </button>
+              </div>
             </div>
 
             {realTeamMembers.length === 0 ? (

@@ -25,6 +25,7 @@ import {
   MinusCircle,
   Phone,
   PlusCircle,
+  RefreshCw,
   Save,
   Search,
   Send,
@@ -103,7 +104,20 @@ export function AdminUsersSection({ canEditMoney, canBan, onConfirm, onViewAsUse
     adminUpdateUserNote,
     adminSendPasswordReset,
     adminSendPersonalNotification,
+    refreshCloudData,
   } = useFarm();
+  const [syncingUsers, setSyncingUsers] = useState(false);
+
+  const handleRefreshUsers = async () => {
+    setSyncingUsers(true);
+    const res = await refreshCloudData();
+    setSyncingUsers(false);
+    if (res.error) {
+      showToast('Could not sync users from server. Check connection or Firebase rules.', 'error');
+    } else {
+      showToast(`Live sync complete: ${res.users} registered ${res.users === 1 ? 'user' : 'users'} found.`, res.users > 0 ? 'success' : 'info');
+    }
+  };
 
   const [search, setSearch] = useState('');
   const [statusFilter, setStatusFilter] = useState<'All' | 'Active' | 'Suspended' | 'Banned'>('All');
@@ -311,6 +325,15 @@ export function AdminUsersSection({ canEditMoney, canBan, onConfirm, onViewAsUse
               {statusCounts.Banned} Banned
             </span>
           )}
+          <button
+            type="button"
+            onClick={handleRefreshUsers}
+            disabled={syncingUsers}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-slate-900 text-white dark:bg-pink-600 hover:opacity-90 disabled:opacity-60 transition cursor-pointer"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 ${syncingUsers ? 'animate-spin' : ''}`} aria-hidden="true" />
+            {syncingUsers ? 'Syncing...' : 'Refresh'}
+          </button>
         </div>
       </div>
 
@@ -375,9 +398,24 @@ export function AdminUsersSection({ canEditMoney, canBan, onConfirm, onViewAsUse
 
       {/* Empty State */}
       {paged.length === 0 ? (
-        <div className="rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-10 text-center flex flex-col items-center gap-2 text-slate-400">
+        <div className="rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-10 text-center flex flex-col items-center gap-3 text-slate-500 dark:text-slate-400">
           <Users className="w-8 h-8 opacity-40" aria-hidden="true" />
-          <p className="text-sm font-semibold">No users match your search filter.</p>
+          <p className="text-sm font-semibold">
+            {allUsers.length === 0
+              ? 'No registered users are currently in the cloud database.'
+              : 'No users match your search filter.'}
+          </p>
+          {allUsers.length === 0 && (
+            <button
+              type="button"
+              onClick={handleRefreshUsers}
+              disabled={syncingUsers}
+              className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-pink-600 hover:bg-pink-700 text-white text-xs font-bold transition disabled:opacity-60"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${syncingUsers ? 'animate-spin' : ''}`} aria-hidden="true" />
+              {syncingUsers ? 'Syncing...' : 'Sync Users Now'}
+            </button>
+          )}
         </div>
       ) : (
         <>

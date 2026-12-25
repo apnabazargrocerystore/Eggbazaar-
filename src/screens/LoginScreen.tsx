@@ -1,24 +1,59 @@
 import { useState, type FormEvent } from 'react';
-import { AlertCircle, Eye, EyeOff, Home, Lock, PlayCircle, User } from 'lucide-react';
+import { AlertCircle, Eye, EyeOff, Home, Lock, Mail, Phone, PlayCircle, ShieldCheck, User } from 'lucide-react';
 import { useFarm } from '../context/FarmContext';
 import { ASSETS } from '../data/assets';
 import { AssetImg } from '../components/AssetImg';
 
 export function LoginScreen() {
-  const { login, setAuthStage, replayIntro } = useFarm();
+  const { login, restoreMissingAccountLogin, setAuthStage, replayIntro } = useFarm();
   const [identifier, setIdentifier] = useState('');
   const [password, setPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
   const [rememberMe, setRememberMe] = useState(true);
   const [error, setError] = useState('');
+  const [submitting, setSubmitting] = useState(false);
   const [forgotOpen, setForgotOpen] = useState(false);
+  const [restoreMode, setRestoreMode] = useState(false);
+  const [restoreUsername, setRestoreUsername] = useState('');
+  const [restoreEmail, setRestoreEmail] = useState('');
+  const [restorePhone, setRestorePhone] = useState('');
+  const [restorePassword, setRestorePassword] = useState('');
+  const [restoreSubmitting, setRestoreSubmitting] = useState(false);
 
-  const handleSubmit = (e: FormEvent) => {
+  const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
     setError('');
-    const res = login(identifier, password);
-    if (!res.ok) {
-      setError(res.message);
+    setSubmitting(true);
+    try {
+      const res = await login(identifier, password);
+      if (!res.ok) {
+        setError(res.message);
+        if (res.needsPasswordRestore) {
+          setRestoreUsername(res.restoreUsername || identifier.trim().replace(/^@/, ''));
+          setRestoreMode(true);
+        }
+      }
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const handleRestoreSubmit = async (e: FormEvent) => {
+    e.preventDefault();
+    setError('');
+    setRestoreSubmitting(true);
+    try {
+      const res = await restoreMissingAccountLogin({
+        username: restoreUsername,
+        email: restoreEmail,
+        phone: restorePhone,
+        newPassword: restorePassword,
+      });
+      if (!res.ok) {
+        setError(res.message);
+      }
+    } finally {
+      setRestoreSubmitting(false);
     }
   };
 
@@ -232,8 +267,8 @@ export function LoginScreen() {
                 </button>
               </div>
 
-              {forgotOpen && (
-                <div className="rounded-2xl bg-surface-container-lowest border border-outline p-3.5 text-xs font-semibold text-on-surface-variant flex flex-col gap-1.5">
+              {forgotOpen && !restoreMode && (
+                <div className="rounded-2xl bg-surface-container-lowest border border-outline p-3.5 text-xs font-semibold text-on-surface-variant flex flex-col gap-2">
                   <p className="font-bold text-on-surface">Need help accessing your account?</p>
                   <p>
                     Contact official EggBazaar Support from your registered @gmail.com address at{' '}
@@ -245,16 +280,115 @@ export function LoginScreen() {
                     </a>{' '}
                     to verify and recover your password.
                   </p>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setError('');
+                      setRestoreUsername(identifier.trim().replace(/^@/, ''));
+                      setRestoreMode(true);
+                    }}
+                    className="self-start text-primary font-extrabold underline underline-offset-2"
+                  >
+                    Restore account missing password
+                  </button>
                 </div>
               )}
 
               <button
                 type="submit"
-                className="w-full py-3.5 rounded-2xl pinkcoop-btn-lime font-title text-lg font-bold transition mt-1 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary"
+                disabled={submitting}
+                className="w-full py-3.5 rounded-2xl pinkcoop-btn-lime font-title text-lg font-bold transition mt-1 disabled:opacity-65 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary"
               >
-                Log In
+                {submitting ? 'Checking Account...' : 'Log In'}
               </button>
             </form>
+
+            {restoreMode && (
+              <form
+                onSubmit={handleRestoreSubmit}
+                className="rounded-2xl bg-surface-container-lowest border-2 border-primary/30 p-4 flex flex-col gap-3"
+                noValidate
+              >
+                <div className="flex items-start gap-2.5">
+                  <ShieldCheck className="w-5 h-5 text-primary shrink-0 mt-0.5" aria-hidden="true" />
+                  <div>
+                    <h2 className="font-title text-sm font-extrabold text-on-surface">
+                      Restore Existing Account Login
+                    </h2>
+                    <p className="text-[11px] font-semibold text-on-surface-variant mt-0.5">
+                      Verify your exact registered username, @gmail.com email, and 11-digit phone number to set your password.
+                    </p>
+                  </div>
+                </div>
+                <div className="relative">
+                  <User className="w-4 h-4 text-primary absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" aria-hidden="true" />
+                  <input
+                    type="text"
+                    placeholder="Registered username"
+                    value={restoreUsername}
+                    onChange={(e) => setRestoreUsername(e.target.value)}
+                    className="w-full h-11 pl-9 pr-3 rounded-xl bg-white text-on-surface border border-outline text-xs font-bold focus:outline-none focus:ring-2 focus:ring-primary"
+                  />
+                </div>
+                <div className="relative">
+                  <Mail className="w-4 h-4 text-primary absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" aria-hidden="true" />
+                  <input
+                    type="email"
+                    placeholder="Registered @gmail.com email"
+                    value={restoreEmail}
+                    onChange={(e) => setRestoreEmail(e.target.value)}
+                    className="w-full h-11 pl-9 pr-3 rounded-xl bg-white text-on-surface border border-outline text-xs font-bold focus:outline-none focus:ring-2 focus:ring-primary"
+                  />
+                </div>
+                <div className="relative">
+                  <Phone className="w-4 h-4 text-primary absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" aria-hidden="true" />
+                  <input
+                    type="tel"
+                    placeholder="Registered 11-digit phone (03XXXXXXXXX)"
+                    value={restorePhone}
+                    onChange={(e) => setRestorePhone(e.target.value)}
+                    className="w-full h-11 pl-9 pr-3 rounded-xl bg-white text-on-surface border border-outline text-xs font-bold focus:outline-none focus:ring-2 focus:ring-primary"
+                  />
+                </div>
+                <div className="relative">
+                  <Lock className="w-4 h-4 text-primary absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" aria-hidden="true" />
+                  <input
+                    type={showPassword ? 'text' : 'password'}
+                    placeholder="New strong password (8+ chars, A-Z, 0-9, @#$)"
+                    value={restorePassword}
+                    onChange={(e) => setRestorePassword(e.target.value)}
+                    className="w-full h-11 pl-9 pr-11 rounded-xl bg-white text-on-surface border border-outline text-xs font-bold focus:outline-none focus:ring-2 focus:ring-primary"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowPassword((s) => !s)}
+                    aria-label={showPassword ? 'Hide password' : 'Show password'}
+                    className="absolute right-1.5 top-1/2 -translate-y-1/2 w-8 h-8 rounded-lg flex items-center justify-center text-primary"
+                  >
+                    {showPassword ? <EyeOff className="w-4 h-4" aria-hidden="true" /> : <Eye className="w-4 h-4" aria-hidden="true" />}
+                  </button>
+                </div>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="submit"
+                    disabled={restoreSubmitting}
+                    className="flex-1 py-2.5 rounded-xl pinkcoop-btn-berry text-xs font-extrabold disabled:opacity-65"
+                  >
+                    {restoreSubmitting ? 'Restoring...' : 'Verify & Set Password'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setRestoreMode(false);
+                      setError('');
+                    }}
+                    className="px-3 py-2.5 rounded-xl border border-outline text-xs font-bold text-on-surface-variant"
+                  >
+                    Cancel
+                  </button>
+                </div>
+              </form>
+            )}
 
             <p className="text-center text-xs sm:text-sm font-bold text-on-surface-variant">
               New to EggBazaar?{' '}
