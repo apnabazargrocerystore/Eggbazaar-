@@ -474,6 +474,7 @@ function mergeAdminUsers(
           referralJoinsL1: Math.max(top.referralJoinsL1 ?? 0, base.referralJoinsL1 ?? 0),
           hens: Math.max(top.hens ?? 0, base.hens ?? 0),
           eggsCollected: Math.max(top.eggsCollected ?? 0, base.eggsCollected ?? 0),
+          eggsSold: Math.max(top.eggsSold ?? 0, base.eggsSold ?? 0),
           walletBalance: pickBaseWallet ? base.walletBalance ?? 0 : top.walletBalance ?? 0,
           totalWithdrawn: pickBaseWallet ? base.totalWithdrawn ?? 0 : top.totalWithdrawn ?? 0,
           totalDeposits: Math.max(topDep, baseDep),
@@ -2307,30 +2308,33 @@ export function FarmProvider({ children }: { children: React.ReactNode }) {
 
         let nextRootWallet = cleanRemote.walletBalance;
         let nextUsers = cleanRemote.adminUsers;
-        if (isOwnerUsername(buyerKey)) {
-          nextRootWallet = Math.max(0, (cleanRemote.walletBalance ?? 0) - totalCost);
-        } else {
-          const allUsers = mergeAdminUsers(
-            cleanRemote.adminUsers,
-            pendingLocalUsersRef.current,
-            accountsRef.current
-          );
-          nextUsers = allUsers.map((u) => {
-            if (u.username.trim().toLowerCase() !== buyerKey) return u;
-            const ownedQty = mergedPlans
-              .filter(
-                (p) =>
-                  p.status === 'Active' &&
-                  (p.ownerUsername ?? '').trim().toLowerCase() === buyerKey
-              )
-              .reduce((sum, p) => sum + p.quantity, 0);
-            return {
-              ...u,
-              walletBalance: Math.max(0, (u.walletBalance ?? 0) - totalCost),
-              hens: Math.max((u.hens ?? 0) + hensAdded, ownedQty),
-              walletUpdatedAt: now,
-            };
-          });
+        const alreadyPurchased = cleanRemote.plans.some((p) => newPlanIds.has(p.id));
+        if (!alreadyPurchased) {
+          if (isOwnerUsername(buyerKey)) {
+            nextRootWallet = Math.max(0, (cleanRemote.walletBalance ?? 0) - totalCost);
+          } else {
+            const allUsers = mergeAdminUsers(
+              cleanRemote.adminUsers,
+              pendingLocalUsersRef.current,
+              accountsRef.current
+            );
+            nextUsers = allUsers.map((u) => {
+              if (u.username.trim().toLowerCase() !== buyerKey) return u;
+              const ownedQty = mergedPlans
+                .filter(
+                  (p) =>
+                    p.status === 'Active' &&
+                    (p.ownerUsername ?? '').trim().toLowerCase() === buyerKey
+                )
+                .reduce((sum, p) => sum + p.quantity, 0);
+              return {
+                ...u,
+                walletBalance: Math.max(0, (u.walletBalance ?? 0) - totalCost),
+                hens: Math.max((u.hens ?? 0) + hensAdded, ownedQty),
+                walletUpdatedAt: now,
+              };
+            });
+          }
         }
 
         return stripUndefinedDeep({
@@ -2443,11 +2447,21 @@ export function FarmProvider({ children }: { children: React.ReactNode }) {
                 ? {
                     ...u,
                     walletBalance: (u.walletBalance ?? 0) + payout,
+                    eggsSold: (u.eggsSold ?? 0) + quantity,
                     walletUpdatedAt: now,
                   }
                 : u
             );
           }
+        } else if (!isOwnerUsername(sellerKey)) {
+          nextUsers = nextUsers.map((u) =>
+            u.username.trim().toLowerCase() === sellerKey
+              ? {
+                  ...u,
+                  eggsSold: (u.eggsSold ?? 0) + quantity,
+                }
+              : u
+          );
         }
 
         const mergedTxs = mergeTransactions(
@@ -3711,14 +3725,26 @@ export function FarmProvider({ children }: { children: React.ReactNode }) {
             const isNonOwnerSession =
               Boolean(sessionUsernameRef.current) &&
               !isOwnerUsername(sessionUsernameRef.current);
-            const keepRootWallet =
+            const protectedGlobal =
               isNonOwnerSession && remotePayload
-                ? remotePayload.walletBalance
-                : cleanedLocal.walletBalance;
-            const keepReferrals =
-              isNonOwnerSession && remotePayload?.referrals
-                ? remotePayload.referrals
-                : cleanedLocal.referrals;
+                ? {
+                    profile: remotePayload.profile,
+                    walletBalance: remotePayload.walletBalance,
+                    totalWithdrawn: remotePayload.totalWithdrawn,
+                    eggsSold: remotePayload.eggsSold,
+                    referrals: remotePayload.referrals,
+                    adminSettings: remotePayload.adminSettings,
+                    depositAccounts: remotePayload.depositAccounts,
+                    henCatalog: remotePayload.henCatalog,
+                    henUnitPrice: remotePayload.henUnitPrice,
+                    desiHenUnitPrice: remotePayload.desiHenUnitPrice,
+                    eggRate: remotePayload.eggRate,
+                    desiEggRate: remotePayload.desiEggRate,
+                    announcements: remotePayload.announcements,
+                    adminAccounts: remotePayload.adminAccounts,
+                    payoutAccounts: remotePayload.payoutAccounts,
+                  }
+                : {};
             const mergedPlans = mergeHenPlans(
               mergeHenPlans(pendingLocalPlansRef.current, cleanedLocal.plans ?? []),
               remotePayload?.plans ?? []
@@ -3732,8 +3758,7 @@ export function FarmProvider({ children }: { children: React.ReactNode }) {
             );
             const withBonus = reconcileDepositAndReferralBonusEggs({
               ...cleanedLocal,
-              walletBalance: keepRootWallet,
-              referrals: keepReferrals,
+              ...protectedGlobal,
               plans: mergedPlans,
               transactions: mergedTxs,
               depositRequests: mergedDeposits,
@@ -3809,14 +3834,26 @@ export function FarmProvider({ children }: { children: React.ReactNode }) {
             const isNonOwnerSession =
               Boolean(sessionUsernameRef.current) &&
               !isOwnerUsername(sessionUsernameRef.current);
-            const keepRootWallet =
+            const protectedGlobal =
               isNonOwnerSession && remotePayload
-                ? remotePayload.walletBalance
-                : cleanedLocal.walletBalance;
-            const keepReferrals =
-              isNonOwnerSession && remotePayload?.referrals
-                ? remotePayload.referrals
-                : cleanedLocal.referrals;
+                ? {
+                    profile: remotePayload.profile,
+                    walletBalance: remotePayload.walletBalance,
+                    totalWithdrawn: remotePayload.totalWithdrawn,
+                    eggsSold: remotePayload.eggsSold,
+                    referrals: remotePayload.referrals,
+                    adminSettings: remotePayload.adminSettings,
+                    depositAccounts: remotePayload.depositAccounts,
+                    henCatalog: remotePayload.henCatalog,
+                    henUnitPrice: remotePayload.henUnitPrice,
+                    desiHenUnitPrice: remotePayload.desiHenUnitPrice,
+                    eggRate: remotePayload.eggRate,
+                    desiEggRate: remotePayload.desiEggRate,
+                    announcements: remotePayload.announcements,
+                    adminAccounts: remotePayload.adminAccounts,
+                    payoutAccounts: remotePayload.payoutAccounts,
+                  }
+                : {};
             const mergedPlans = mergeHenPlans(
               mergeHenPlans(pendingLocalPlansRef.current, cleanedLocal.plans ?? []),
               remotePayload?.plans ?? []
@@ -3830,8 +3867,7 @@ export function FarmProvider({ children }: { children: React.ReactNode }) {
             );
             const withBonus = reconcileDepositAndReferralBonusEggs({
               ...cleanedLocal,
-              walletBalance: keepRootWallet,
-              referrals: keepReferrals,
+              ...protectedGlobal,
               plans: mergedPlans,
               transactions: mergedTxs,
               depositRequests: mergedDeposits,
@@ -5271,9 +5307,17 @@ export function FarmProvider({ children }: { children: React.ReactNode }) {
               adminUsers: bonusPatch.adminUsers,
               totalWithdrawn: prev.totalWithdrawn,
             };
+        const nextAdminUsers = !isOwnerUsername(sessionUsername)
+          ? walletPatch.adminUsers.map((u) =>
+              u.username.trim().toLowerCase() === sessionUsername.trim().toLowerCase()
+                ? { ...u, eggsSold: (u.eggsSold ?? 0) + cleanQty }
+                : u
+            )
+          : walletPatch.adminUsers;
         return {
           ...prev,
           ...walletPatch,
+          adminUsers: nextAdminUsers,
           referrals: bonusPatch.referrals,
           eggsSold: prev.eggsSold + cleanQty,
           plans: updatedPlans,
@@ -6013,19 +6057,55 @@ export function FarmProvider({ children }: { children: React.ReactNode }) {
 
   const approveWithdrawalRequest = useCallback(
     (id: string) => {
-      let approvedAmt = 0;
-      let label = '';
+      const targetOuter = state.withdrawalRequests.find((r) => r.id === id);
+      if (!targetOuter || targetOuter.status !== 'Pending') return;
+      const reviewedAt = formatNowTimestamp();
+      const ownerInfo = resolveWithdrawalOwner(
+        {
+          username: targetOuter.username,
+          accountNumber: targetOuter.accountNumber,
+          accountTitle: targetOuter.accountTitle,
+        },
+        state.adminUsers,
+        state.profile
+      );
+      pendingWithdrawalDecisionsRef.current.set(id, {
+        status: 'Approved',
+        reviewedAt,
+        username: ownerInfo.username,
+      });
+
       setState((prev) => {
         const target = prev.withdrawalRequests.find((r) => r.id === id);
         if (!target || target.status !== 'Pending') return prev;
-        approvedAmt = target.amount;
-        label = target.providerLabel;
-
+        const owner = resolveWithdrawalOwner(
+          {
+            username: target.username,
+            accountNumber: target.accountNumber,
+            accountTitle: target.accountTitle,
+          },
+          prev.adminUsers,
+          prev.profile
+        );
+        const nowMs = Date.now();
         return {
           ...prev,
-          totalWithdrawn: prev.totalWithdrawn + target.amount,
+          totalWithdrawn: owner.isOwner ? prev.totalWithdrawn + target.amount : prev.totalWithdrawn,
+          adminUsers: owner.isOwner
+            ? prev.adminUsers
+            : prev.adminUsers.map((u) =>
+                u.username.trim().toLowerCase() === owner.username.trim().toLowerCase()
+                  ? {
+                      ...u,
+                      totalWithdrawn: (u.totalWithdrawn ?? 0) + target.amount,
+                      walletUpdatedAt: nowMs,
+                    }
+                  : u
+              ),
           withdrawalRequests: prev.withdrawalRequests.map((r) =>
-            r.id === id ? { ...r, status: 'Approved', reviewedAt: formatNowTimestamp() } : r
+            r.id === id
+              ? { ...r, status: 'Approved', reviewedAt, username: owner.username }
+              : r
           ),
           transactions: prev.transactions.map((tx) =>
             tx.id === `tx-${id}`
@@ -6039,7 +6119,7 @@ export function FarmProvider({ children }: { children: React.ReactNode }) {
           ),
           notifications: [
             {
-              id: `notif-wd-${Date.now()}`,
+              id: `notif-wd-approved-${id}`,
               title: 'Withdrawal Approved & Sent!',
               body: `${formatRupees(target.amount)} has been paid to ${target.providerLabel} (${target.accountNumber}).`,
               time: 'Just now',
@@ -6051,47 +6131,114 @@ export function FarmProvider({ children }: { children: React.ReactNode }) {
         };
       });
 
-      if (approvedAmt > 0) {
-        showToast(
-          `Approved! ${formatRupees(approvedAmt)} payout marked paid to ${label}.`,
-          'success'
-        );
-      }
+      void persistWithdrawalDecisionToCloud(id, 'Approved', {
+        reviewedAt,
+        adminEmail: state.profile.email || OWNER_ADMIN_ACCOUNT.email,
+      });
+
+      showToast(
+        `Approved! ${formatRupees(targetOuter.amount)} payout marked paid to ${targetOuter.providerLabel}.`,
+        'success'
+      );
     },
-    [showToast]
+    [
+      persistWithdrawalDecisionToCloud,
+      showToast,
+      state.adminUsers,
+      state.profile,
+      state.withdrawalRequests,
+    ]
   );
 
   const rejectWithdrawalRequest = useCallback(
     (id: string) => {
-      let refunded = 0;
+      const targetOuter = state.withdrawalRequests.find((r) => r.id === id);
+      if (!targetOuter || targetOuter.status !== 'Pending') return;
+      const reviewedAt = formatNowTimestamp();
+      const ownerInfo = resolveWithdrawalOwner(
+        {
+          username: targetOuter.username,
+          accountNumber: targetOuter.accountNumber,
+          accountTitle: targetOuter.accountTitle,
+        },
+        state.adminUsers,
+        state.profile
+      );
+      const shouldRefundOuter = targetOuter.source !== 'egg-sale';
+      pendingWithdrawalDecisionsRef.current.set(id, {
+        status: 'Rejected',
+        reviewedAt,
+        username: ownerInfo.username,
+      });
+
       setState((prev) => {
         const target = prev.withdrawalRequests.find((r) => r.id === id);
         if (!target || target.status !== 'Pending') return prev;
-        refunded = target.amount;
-
+        const owner = resolveWithdrawalOwner(
+          {
+            username: target.username,
+            accountNumber: target.accountNumber,
+            accountTitle: target.accountTitle,
+          },
+          prev.adminUsers,
+          prev.profile
+        );
+        const shouldRefund = target.source !== 'egg-sale';
+        const nowMs = Date.now();
         return {
           ...prev,
-          walletBalance: prev.walletBalance + target.amount,
+          walletBalance: owner.isOwner && shouldRefund ? prev.walletBalance + target.amount : prev.walletBalance,
+          adminUsers: !owner.isOwner && shouldRefund
+            ? prev.adminUsers.map((u) =>
+                u.username.trim().toLowerCase() === owner.username.trim().toLowerCase()
+                  ? {
+                      ...u,
+                      walletBalance: (u.walletBalance ?? 0) + target.amount,
+                      walletUpdatedAt: nowMs,
+                    }
+                  : u
+              )
+            : prev.adminUsers,
           withdrawalRequests: prev.withdrawalRequests.map((r) =>
-            r.id === id ? { ...r, status: 'Rejected', reviewedAt: formatNowTimestamp() } : r
+            r.id === id
+              ? { ...r, status: 'Rejected', reviewedAt, username: owner.username }
+              : r
           ),
           transactions: prev.transactions.map((tx) =>
             tx.id === `tx-${id}`
               ? {
                   ...tx,
                   title: `Withdrawal Rejected (${target.providerLabel})`,
-                  detail: `Refunded back to EggBazaar Wallet`,
-                  method: 'Refunded',
+                  detail: shouldRefund
+                    ? `Refunded back to EggBazaar Wallet`
+                    : `Rejected by admin`,
+                  method: shouldRefund ? 'Refunded' : 'Rejected',
                 }
               : tx
           ),
         };
       });
-      if (refunded > 0) {
-        showToast(`Request rejected. ${formatRupees(refunded)} refunded to wallet.`, 'info');
-      }
+
+      void persistWithdrawalDecisionToCloud(id, 'Rejected', {
+        reason: 'Rejected by admin',
+        reviewedAt,
+        adminEmail: state.profile.email || OWNER_ADMIN_ACCOUNT.email,
+      });
+
+      showToast(
+        shouldRefundOuter
+          ? `Request rejected. ${formatRupees(targetOuter.amount)} refunded to @${ownerInfo.username} wallet.`
+          : `Request rejected for @${ownerInfo.username}.`,
+        'info'
+      );
     },
-    [showToast]
+    [
+      persistWithdrawalDecisionToCloud,
+      showToast,
+      state.adminUsers,
+      state.profile,
+      state.withdrawalRequests,
+    ]
   );
 
   const requestWithdrawal = useCallback(
@@ -7996,10 +8143,27 @@ export function FarmProvider({ children }: { children: React.ReactNode }) {
     const userRow = state.adminUsers.find((u) => u.username.trim().toLowerCase() === key);
     const userRefEggs = userRow?.freeEggsClaimed ?? 0;
     const realTeamRefs = state.adminUsers.filter((u) => cleanRefKey(u.referredBy) === key);
+    const ownedDeposits = state.depositRequests.filter(
+      (d) =>
+        resolveDepositOwner(d, state.adminUsers, state.profile).username.trim().toLowerCase() ===
+        key
+    );
+    const ownedWithdrawals = state.withdrawalRequests.filter(
+      (w) =>
+        resolveWithdrawalOwner(
+          { username: w.username, accountNumber: w.accountNumber, accountTitle: w.accountTitle },
+          state.adminUsers,
+          state.profile
+        ).username.trim().toLowerCase() === key
+    );
     return {
       ...state,
       plans: ownedPlans,
+      depositRequests: ownedDeposits,
+      withdrawalRequests: ownedWithdrawals,
       walletBalance: activeBalance,
+      totalWithdrawn: userRow?.totalWithdrawn ?? 0,
+      eggsSold: userRow?.eggsSold ?? 0,
       referrals: {
         ...state.referrals,
         totalReferrals: realTeamRefs.length,
