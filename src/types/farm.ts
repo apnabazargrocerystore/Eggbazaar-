@@ -121,6 +121,7 @@ export interface ReferralStats {
   referralRewardsEggs: number;
   inviteUrl: string;
   claimedEggsCount?: number;
+  availableBonusEggs?: number;
   farmiHenClaimed?: boolean;
   desiHenClaimed?: boolean;
   lastClaimAt?: string;
@@ -192,6 +193,9 @@ export interface AdminDirectoryUser {
   referralJoinsL3?: number;
   commissionEarned?: number;
   freeEggsClaimed?: number;
+  bonusEggs?: number;
+  depositBonusEggAwarded?: boolean;
+  referralBonusAwardedToReferrer?: boolean;
   lastClaimDate?: string;
 }
 

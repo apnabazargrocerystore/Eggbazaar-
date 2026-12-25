@@ -474,6 +474,14 @@ function mergeAdminUsers(
           walletBalance: pickBaseWallet ? base.walletBalance ?? 0 : top.walletBalance ?? 0,
           totalWithdrawn: pickBaseWallet ? base.totalWithdrawn ?? 0 : top.totalWithdrawn ?? 0,
           totalDeposits: Math.max(topDep, baseDep),
+          freeEggsClaimed: Math.max(top.freeEggsClaimed ?? 0, base.freeEggsClaimed ?? 0),
+          bonusEggs: pickBaseWallet ? base.bonusEggs ?? 0 : top.bonusEggs ?? 0,
+          depositBonusEggAwarded: Boolean(
+            top.depositBonusEggAwarded || base.depositBonusEggAwarded
+          ),
+          referralBonusAwardedToReferrer: Boolean(
+            top.referralBonusAwardedToReferrer || base.referralBonusAwardedToReferrer
+          ),
           walletUpdatedAt: Math.max(topTs, baseTs) || undefined,
           notes: top.notes ?? base.notes,
         });
@@ -724,6 +732,205 @@ function reconcileApprovedDepositsIntoUsers(
     return u;
   });
   return { users: nextUsers, changed, healed };
+}
+
+function getActiveBonusEggs(st: FarmState, activeUsername?: string | null): number {
+  if (!activeUsername || isOwnerUsername(activeUsername)) {
+    return Math.max(0, st.referrals?.availableBonusEggs ?? 0);
+  }
+  const key = activeUsername.trim().toLowerCase();
+  const userRow = st.adminUsers.find((u) => u.username.trim().toLowerCase() === key);
+  return Math.max(0, userRow?.bonusEggs ?? 0);
+}
+
+function deductActiveBonusEggs(
+  prev: FarmState,
+  activeUsername: string | null | undefined,
+  count: number
+): Pick<FarmState, 'referrals' | 'adminUsers'> {
+  if (count <= 0) return { referrals: prev.referrals, adminUsers: prev.adminUsers };
+  if (!activeUsername || isOwnerUsername(activeUsername)) {
+    return {
+      referrals: {
+        ...prev.referrals,
+        availableBonusEggs: Math.max(0, (prev.referrals.availableBonusEggs ?? 0) - count),
+      },
+      adminUsers: prev.adminUsers,
+    };
+  }
+  const key = activeUsername.trim().toLowerCase();
+  const now = Date.now();
+  return {
+    referrals: prev.referrals,
+    adminUsers: prev.adminUsers.map((u) =>
+      u.username.trim().toLowerCase() === key
+        ? {
+            ...u,
+            bonusEggs: Math.max(0, (u.bonusEggs ?? 0) - count),
+            walletUpdatedAt: now,
+          }
+        : u
+    ),
+  };
+}
+
+function reconcileDepositAndReferralBonusEggs(st: FarmState): {
+  state: FarmState;
+  changed: boolean;
+} {
+  if (!Array.isArray(st.adminUsers) || st.adminUsers.length === 0) {
+    return { state: st, changed: false };
+  }
+  const depositorBonus = Math.max(
+    0,
+    Math.floor(st.adminSettings?.referralBonusEggs ?? st.adminSettings?.eggsPerReferral ?? 1)
+  );
+  const referrerBonus = Math.max(
+    0,
+    Math.floor(st.adminSettings?.eggsPerReferral ?? st.adminSettings?.referralBonusEggs ?? 1)
+  );
+  if (depositorBonus === 0 && referrerBonus === 0) {
+    return { state: st, changed: false };
+  }
+
+  let changed = false;
+  const now = Date.now();
+  const ts = formatNowTimestamp();
+  const nextUsers = st.adminUsers.map((u) => ({ ...u }));
+  let nextReferrals = { ...st.referrals };
+  const newTxs: FarmTransaction[] = [];
+  const newNotifs: FarmNotification[] = [];
+  const existingTxIds = new Set((st.transactions ?? []).map((t) => t.id));
+  const existingNotifIds = new Set((st.notifications ?? []).map((n) => n.id));
+  const ownerKey = OWNER_ADMIN_ACCOUNT.username.toLowerCase();
+
+  for (let i = 0; i < nextUsers.length; i++) {
+    const u = nextUsers[i];
+    const uKey = u.username.trim().toLowerCase();
+    if (isOwnerUsername(uKey)) continue;
+    const hasDeposited = (u.totalDeposits ?? 0) > 0;
+    if (!hasDeposited) continue;
+
+    // 1. Depositor free bonus egg(s) on first approved deposit
+    if (!u.depositBonusEggAwarded && depositorBonus > 0) {
+      changed = true;
+      u.bonusEggs = (u.bonusEggs ?? 0) + depositorBonus;
+      u.freeEggsClaimed = (u.freeEggsClaimed ?? 0) + depositorBonus;
+      u.depositBonusEggAwarded = true;
+      u.walletUpdatedAt = now;
+      const txId = `tx-depbonus-${uKey}`;
+      if (!existingTxIds.has(txId)) {
+        newTxs.push({
+          id: txId,
+          type: 'referral',
+          title: `Free Deposit Bonus (+${depositorBonus} ${depositorBonus === 1 ? 'Egg' : 'Eggs'})`,
+          detail: `@${u.username} received ${depositorBonus} free bonus ${depositorBonus === 1 ? 'egg' : 'eggs'} on first deposit`,
+          amountLabel: `+${depositorBonus} ${depositorBonus === 1 ? 'Egg' : 'Eggs'}`,
+          positive: true,
+          timestamp: ts,
+          method: 'Auto Bonus',
+        });
+      }
+      const nId = `notif-depbonus-${uKey}`;
+      if (!existingNotifIds.has(nId)) {
+        newNotifs.push({
+          id: nId,
+          title: `Free Bonus Egg Awarded!`,
+          body: `@${u.username} received +${depositorBonus} free ${depositorBonus === 1 ? 'egg' : 'eggs'} for completing their first deposit.`,
+          time: 'Just now',
+          read: false,
+          targetScreen: 'sell-eggs',
+        });
+      }
+    }
+
+    // 2. Referrer free bonus egg(s) on referred friend's first approved deposit
+    if (!u.referralBonusAwardedToReferrer && referrerBonus > 0) {
+      const refKey = cleanRefKey(u.referredBy);
+      if (refKey && !FALLBACK_REFERRERS.has(refKey) && refKey !== uKey) {
+        if (refKey === ownerKey) {
+          changed = true;
+          const ownerRefs = nextUsers.filter((x) => cleanRefKey(x.referredBy) === ownerKey);
+          nextReferrals = {
+            ...nextReferrals,
+            totalReferrals: Math.max(nextReferrals.totalReferrals ?? 0, ownerRefs.length),
+            activeReferrals: Math.max(
+              nextReferrals.activeReferrals ?? 0,
+              ownerRefs.filter((x) => (x.totalDeposits ?? 0) > 0 || x.hens > 0).length
+            ),
+            referralRewardsEggs: (nextReferrals.referralRewardsEggs ?? 0) + referrerBonus,
+            claimedEggsCount: (nextReferrals.claimedEggsCount ?? 0) + referrerBonus,
+            availableBonusEggs: (nextReferrals.availableBonusEggs ?? 0) + referrerBonus,
+            lastClaimAt: ts,
+          };
+          u.referralBonusAwardedToReferrer = true;
+          u.walletUpdatedAt = now;
+          const txId = `tx-refbonus-${uKey}`;
+          if (!existingTxIds.has(txId)) {
+            newTxs.push({
+              id: txId,
+              type: 'referral',
+              title: `Referral Bonus (+${referrerBonus} Free ${referrerBonus === 1 ? 'Egg' : 'Eggs'})`,
+              detail: `@${u.username} deposited · Auto reward credited to @${OWNER_ADMIN_ACCOUNT.username}`,
+              amountLabel: `+${referrerBonus} ${referrerBonus === 1 ? 'Egg' : 'Eggs'}`,
+              positive: true,
+              timestamp: ts,
+              method: 'Auto Referral Bonus',
+            });
+          }
+          const nId = `notif-refbonus-${uKey}`;
+          if (!existingNotifIds.has(nId)) {
+            newNotifs.push({
+              id: nId,
+              title: 'Referral Free Egg Earned!',
+              body: `Your referral @${u.username} deposited! +${referrerBonus} free ${referrerBonus === 1 ? 'egg has' : 'eggs have'} been added to your account.`,
+              time: 'Just now',
+              read: false,
+              targetScreen: 'sell-eggs',
+            });
+          }
+        } else {
+          const refIdx = nextUsers.findIndex((x) => x.username.trim().toLowerCase() === refKey);
+          if (refIdx >= 0) {
+            changed = true;
+            nextUsers[refIdx] = {
+              ...nextUsers[refIdx],
+              bonusEggs: (nextUsers[refIdx].bonusEggs ?? 0) + referrerBonus,
+              freeEggsClaimed: (nextUsers[refIdx].freeEggsClaimed ?? 0) + referrerBonus,
+              walletUpdatedAt: now,
+            };
+            u.referralBonusAwardedToReferrer = true;
+            u.walletUpdatedAt = now;
+            const txId = `tx-refbonus-${uKey}`;
+            if (!existingTxIds.has(txId)) {
+              newTxs.push({
+                id: txId,
+                type: 'referral',
+                title: `Referral Bonus (+${referrerBonus} Free ${referrerBonus === 1 ? 'Egg' : 'Eggs'})`,
+                detail: `@${u.username} deposited · Auto reward credited to @${nextUsers[refIdx].username}`,
+                amountLabel: `+${referrerBonus} ${referrerBonus === 1 ? 'Egg' : 'Eggs'}`,
+                positive: true,
+                timestamp: ts,
+                method: 'Auto Referral Bonus',
+              });
+            }
+          }
+        }
+      }
+    }
+  }
+
+  if (!changed) return { state: st, changed: false };
+  return {
+    changed: true,
+    state: {
+      ...st,
+      adminUsers: nextUsers,
+      referrals: nextReferrals,
+      transactions: [...newTxs, ...(st.transactions ?? [])],
+      notifications: [...newNotifs, ...(st.notifications ?? [])],
+    },
+  };
 }
 
 function mergeDepositLists(
@@ -1756,7 +1963,7 @@ export function FarmProvider({ children }: { children: React.ReactNode }) {
               ]
           : cleanRemote.notifications;
 
-        return stripUndefinedDeep({
+        const nextStateCandidate: FarmState = {
           ...cleanRemote,
           walletBalance: nextWalletBalance,
           depositRequests: nextDepositRequests,
@@ -1766,7 +1973,12 @@ export function FarmProvider({ children }: { children: React.ReactNode }) {
           auditLogs: nextAuditLogs,
           transactions: nextTransactions,
           notifications: nextNotifications,
-        });
+        };
+        const withBonusEggs =
+          status === 'Approved'
+            ? reconcileDepositAndReferralBonusEggs(nextStateCandidate).state
+            : nextStateCandidate;
+        return stripUndefinedDeep(withBonusEggs);
       };
 
       try {
@@ -1920,7 +2132,7 @@ export function FarmProvider({ children }: { children: React.ReactNode }) {
                   (a) => a.username.trim().toLowerCase() === activeUname.trim().toLowerCase()
                 )
               : null;
-            return {
+            const baseNext: FarmState = {
               ...cleanNext,
               depositRequests: finalDeposits,
               adminDeposits: finalAdminDeposits,
@@ -1944,6 +2156,7 @@ export function FarmProvider({ children }: { children: React.ReactNode }) {
               adminUsers: finalUsers,
               coopSecondsRemaining: prev.coopSecondsRemaining,
             };
+            return reconcileDepositAndReferralBonusEggs(baseNext).state;
           });
         }
       } else {
@@ -2018,11 +2231,12 @@ export function FarmProvider({ children }: { children: React.ReactNode }) {
           pendingLocalDepositsRef.current.length > 0 ||
           pendingDepositDecisionsRef.current.size > 0;
 
-        const hasMissingApprovedCredit = reconcileApprovedDepositsIntoUsers(
-          cleanNext.adminUsers,
-          cleanNext.depositRequests,
-          cleanNext.profile
-        ).changed;
+        const hasMissingApprovedCredit =
+          reconcileApprovedDepositsIntoUsers(
+            cleanNext.adminUsers,
+            cleanNext.depositRequests,
+            cleanNext.profile
+          ).changed || reconcileDepositAndReferralBonusEggs(cleanNext).changed;
 
         if (
           !hadDummyData &&
@@ -2113,7 +2327,7 @@ export function FarmProvider({ children }: { children: React.ReactNode }) {
               }
             : cleanNext.referrals;
 
-          return {
+          const nextSnapshotState: FarmState = {
             ...cleanNext,
             depositRequests: mergedDeposits,
             adminDeposits: mergedAdminDeposits,
@@ -2123,6 +2337,7 @@ export function FarmProvider({ children }: { children: React.ReactNode }) {
             adminLiveAlerts: mergedAlerts,
             coopSecondsRemaining: prev.coopSecondsRemaining,
           };
+          return reconcileDepositAndReferralBonusEggs(nextSnapshotState).state;
         });
 
         if (isBrandNewAlert && newestAlert) {
@@ -2361,14 +2576,15 @@ export function FarmProvider({ children }: { children: React.ReactNode }) {
               remotePayload
                 ? remotePayload.walletBalance
                 : cleanedLocal.walletBalance;
-            const finalPayload = stripUndefinedDeep({
+            const reconciledPayload = reconcileDepositAndReferralBonusEggs({
               ...cleanedLocal,
               walletBalance: keepRootWallet,
               depositRequests: mergedDeposits,
               adminDeposits: mergedAdminDeposits,
               adminUsers: healedUsers,
               adminLiveAlerts: mergedAlerts,
-            });
+            } as FarmState).state;
+            const finalPayload = stripUndefinedDeep(reconciledPayload);
             lastCloudStateFingerprintRef.current = JSON.stringify(finalPayload);
             tx.set(stateDocRef, { payload: finalPayload, updatedAt: Date.now() }, { merge: true });
           });
@@ -2415,13 +2631,14 @@ export function FarmProvider({ children }: { children: React.ReactNode }) {
               remotePayload
                 ? remotePayload.walletBalance
                 : cleanedLocal.walletBalance;
-            const finalPayload = stripUndefinedDeep({
+            const reconciledPayload = reconcileDepositAndReferralBonusEggs({
               ...cleanedLocal,
               walletBalance: keepRootWallet,
               depositRequests: mergedDeposits,
               adminDeposits: mergedAdminDeposits,
               adminUsers: healedUsers,
-            });
+            } as FarmState).state;
+            const finalPayload = stripUndefinedDeep(reconciledPayload);
             lastCloudStateFingerprintRef.current = JSON.stringify(finalPayload);
             await setDoc(stateDocRef, { payload: finalPayload, updatedAt: Date.now() }, { merge: true });
           } catch (error) {
@@ -3645,10 +3862,14 @@ export function FarmProvider({ children }: { children: React.ReactNode }) {
       const breedLabel = isDesi ? 'Desi Eggs' : 'Farmi Eggs';
       const activeEggRate = isDesi ? state.desiEggRate : state.eggRate;
 
-      const totalBreedEggsBefore = state.plans
+      const bonusEggsBefore = !isDesi ? getActiveBonusEggs(state, sessionUsername) : 0;
+      const planBreedEggs = state.plans
         .filter((p) => (p.breed ?? 'farmi') === breed)
         .reduce((sum, p) => sum + p.availableToSell, 0);
-      const totalEggsBefore = state.plans.reduce((sum, p) => sum + p.availableToSell, 0);
+      const totalBreedEggsBefore = planBreedEggs + bonusEggsBefore;
+      const totalEggsBefore =
+        state.plans.reduce((sum, p) => sum + p.availableToSell, 0) +
+        getActiveBonusEggs(state, sessionUsername);
 
       if (totalBreedEggsBefore <= 0) {
         const msg = `You have no ${breedLabel.toLowerCase()} available to sell right now.`;
@@ -3780,16 +4001,25 @@ export function FarmProvider({ children }: { children: React.ReactNode }) {
               ...(prev.adminLiveAlerts ?? []),
             ].slice(0, 50);
 
+        const bonusPatch =
+          !isDesi && toDeduct > 0
+            ? deductActiveBonusEggs(prev, sessionUsername, toDeduct)
+            : { referrals: prev.referrals, adminUsers: prev.adminUsers };
         const walletPatch = isWallet
           ? updateActiveWalletBalance(
-              prev,
+              { ...prev, adminUsers: bonusPatch.adminUsers },
               sessionUsername,
               getActiveWalletBalance(prev, sessionUsername) + payout
             )
-          : { walletBalance: prev.walletBalance, adminUsers: prev.adminUsers, totalWithdrawn: prev.totalWithdrawn };
+          : {
+              walletBalance: prev.walletBalance,
+              adminUsers: bonusPatch.adminUsers,
+              totalWithdrawn: prev.totalWithdrawn,
+            };
         return {
           ...prev,
           ...walletPatch,
+          referrals: bonusPatch.referrals,
           eggsSold: prev.eggsSold + cleanQty,
           plans: updatedPlans,
           withdrawalRequests: nextWithdrawalRequests,
@@ -5450,7 +5680,7 @@ export function FarmProvider({ children }: { children: React.ReactNode }) {
             createdBy: activeAdmin.email,
             timestamp: now,
           };
-          return {
+          const nextOptimistic: FarmState = {
             ...prev,
             walletBalance: shouldCreditRoot ? prev.walletBalance + target.amount : prev.walletBalance,
             depositRequests: prev.depositRequests.map((r) =>
@@ -5492,6 +5722,7 @@ export function FarmProvider({ children }: { children: React.ReactNode }) {
             ledgerEntries: [ledger, ...prev.ledgerEntries],
             auditLogs: [auditLog, ...prev.auditLogs],
           };
+          return reconcileDepositAndReferralBonusEggs(nextOptimistic).state;
         }
 
         const target = prev.adminDeposits.find((d) => d.id === id);
@@ -6358,21 +6589,27 @@ export function FarmProvider({ children }: { children: React.ReactNode }) {
     const desiDailyEggValue = desiDailyEggs * state.desiEggRate;
     const dailyEggValueTotal = farmiDailyEggValue + desiDailyEggValue;
     const dailyEggsTotal = farmiDailyEggs + desiDailyEggs;
-    const totalEggsBalance = state.plans.reduce((sum, p) => sum + p.availableToSell, 0);
-    const farmiEggsBalance = state.plans
-      .filter((p) => (p.breed ?? 'farmi') === 'farmi')
-      .reduce((sum, p) => sum + p.availableToSell, 0);
+    const activeBonusEggs = getActiveBonusEggs(state, sessionUsername);
+    const totalEggsBalance =
+      state.plans.reduce((sum, p) => sum + p.availableToSell, 0) + activeBonusEggs;
+    const farmiEggsBalance =
+      state.plans
+        .filter((p) => (p.breed ?? 'farmi') === 'farmi')
+        .reduce((sum, p) => sum + p.availableToSell, 0) + activeBonusEggs;
     const desiEggsBalance = state.plans
       .filter((p) => p.breed === 'desi')
       .reduce((sum, p) => sum + p.availableToSell, 0);
     const totalEggsCollected = state.plans.reduce((sum, p) => sum + p.collectedEggs, 0);
     const totalHenInvestment = state.plans.reduce((sum, p) => sum + p.quantity * p.unitPrice, 0);
-    const totalProfitEggs = totalEggsCollected + state.referrals.referralRewardsEggs;
     const activeKey = sessionUsername?.trim().toLowerCase() ?? '';
     const isOwnerSession = !activeKey || isOwnerUsername(activeKey);
     const matchingUserRow = !isOwnerSession
       ? state.adminUsers.find((u) => u.username.trim().toLowerCase() === activeKey)
       : undefined;
+    const lifetimeRefEggs = isOwnerSession
+      ? state.referrals.referralRewardsEggs
+      : matchingUserRow?.freeEggsClaimed ?? 0;
+    const totalProfitEggs = totalEggsCollected + lifetimeRefEggs;
     const scopedDeposits = isOwnerSession
       ? state.depositRequests
       : state.depositRequests.filter((d) => {
@@ -6427,10 +6664,21 @@ export function FarmProvider({ children }: { children: React.ReactNode }) {
   const effectiveState = useMemo<FarmState>(() => {
     if (!sessionUsername || isOwnerUsername(sessionUsername)) return state;
     const activeBalance = getActiveWalletBalance(state, sessionUsername);
-    if (activeBalance === state.walletBalance) return state;
+    const key = sessionUsername.trim().toLowerCase();
+    const userRow = state.adminUsers.find((u) => u.username.trim().toLowerCase() === key);
+    const userRefEggs = userRow?.freeEggsClaimed ?? 0;
+    const realTeamRefs = state.adminUsers.filter((u) => cleanRefKey(u.referredBy) === key);
     return {
       ...state,
       walletBalance: activeBalance,
+      referrals: {
+        ...state.referrals,
+        totalReferrals: realTeamRefs.length,
+        activeReferrals: realTeamRefs.filter((u) => (u.totalDeposits ?? 0) > 0 || u.hens > 0).length,
+        referralRewardsEggs: userRefEggs,
+        claimedEggsCount: userRefEggs,
+        availableBonusEggs: userRow?.bonusEggs ?? 0,
+      },
     };
   }, [sessionUsername, state]);
 
