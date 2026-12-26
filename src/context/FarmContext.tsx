@@ -461,6 +461,10 @@ function mergeAdminUsers(
         const baseTs = base.walletUpdatedAt ?? 0;
         const pickBaseWallet =
           baseTs > topTs || (baseTs === topTs && baseDep > topDep);
+        const sameBonusEpoch =
+          baseTs === topTs &&
+          (top.freeEggsClaimed ?? 0) === (base.freeEggsClaimed ?? 0) &&
+          Boolean(top.depositBonusEggAwarded) === Boolean(base.depositBonusEggAwarded);
         map.set(key, {
           ...base,
           ...top,
@@ -479,7 +483,11 @@ function mergeAdminUsers(
           totalWithdrawn: pickBaseWallet ? base.totalWithdrawn ?? 0 : top.totalWithdrawn ?? 0,
           totalDeposits: Math.max(topDep, baseDep),
           freeEggsClaimed: Math.max(top.freeEggsClaimed ?? 0, base.freeEggsClaimed ?? 0),
-          bonusEggs: pickBaseWallet ? base.bonusEggs ?? 0 : top.bonusEggs ?? 0,
+          bonusEggs: sameBonusEpoch
+            ? Math.min(base.bonusEggs ?? 0, top.bonusEggs ?? 0)
+            : pickBaseWallet
+              ? base.bonusEggs ?? 0
+              : top.bonusEggs ?? 0,
           depositBonusEggAwarded: Boolean(
             top.depositBonusEggAwarded || base.depositBonusEggAwarded
           ),
@@ -981,6 +989,19 @@ function isPlanOwnedBy(plan: HenPlan, activeUsername?: string | null): boolean {
   return (plan.ownerUsername ?? '').trim().toLowerCase() === activeUsername.trim().toLowerCase();
 }
 
+function getEffectivePlanEggsSold(plan: HenPlan): number {
+  const inferred = Math.max(0, (plan.collectedEggs ?? 0) - (plan.availableToSell ?? 0));
+  return Math.max(plan.eggsSold ?? 0, inferred);
+}
+
+function getEffectivePlanDropKey(plan: HenPlan): string {
+  if (plan.lastMorningDropKey) return plan.lastMorningDropKey;
+  if (typeof plan.lastAccrualAt === 'number' && plan.lastAccrualAt > 0) {
+    return getPktDateKey(getLastMorningDropMs(plan.lastAccrualAt));
+  }
+  return '';
+}
+
 function mergeHenPlans(primary: HenPlan[], secondary: HenPlan[]): HenPlan[] {
   const byId = new Map<string, HenPlan>();
   const order: string[] = [];
@@ -993,22 +1014,46 @@ function mergeHenPlans(primary: HenPlan[], secondary: HenPlan[]): HenPlan[] {
       order.push(plan.id);
       return;
     }
-    const prevAcc = prev.lastAccrualAt ?? 0;
-    const nextAcc = plan.lastAccrualAt ?? 0;
-    const ownerUsername = prev.ownerUsername || plan.ownerUsername;
-    let chosen: HenPlan;
-    if (nextAcc > prevAcc) {
-      chosen = plan;
-    } else if (prevAcc > nextAcc) {
-      chosen = prev;
-    } else if ((plan.collectedEggs ?? 0) > (prev.collectedEggs ?? 0)) {
-      chosen = plan;
-    } else if ((prev.collectedEggs ?? 0) > (plan.collectedEggs ?? 0)) {
-      chosen = prev;
-    } else {
-      chosen = isPrimary ? plan : prev;
-    }
-    byId.set(plan.id, ownerUsername ? { ...chosen, ownerUsername } : chosen);
+    const base = isPrimary ? prev : plan;
+    const top = isPrimary ? plan : prev;
+    const ownerUsername = top.ownerUsername || base.ownerUsername;
+
+    // Strict monotonic invariant: sold eggs can NEVER resurrect across refresh, re-login, or stale tabs
+    const mergedCollected = Math.max(base.collectedEggs ?? 0, top.collectedEggs ?? 0);
+    const mergedSold = Math.max(getEffectivePlanEggsSold(base), getEffectivePlanEggsSold(top));
+    const mergedAvailable = Math.max(0, mergedCollected - mergedSold);
+    const mergedRemaining = Math.min(
+      base.remainingDays ?? base.totalDays ?? 300,
+      top.remainingDays ?? top.totalDays ?? 300
+    );
+    const mergedLastAccrualAt = Math.max(base.lastAccrualAt ?? 0, top.lastAccrualAt ?? 0);
+    const baseDropKey = getEffectivePlanDropKey(base);
+    const topDropKey = getEffectivePlanDropKey(top);
+    const mergedDropKey =
+      baseDropKey && topDropKey
+        ? baseDropKey >= topDropKey
+          ? baseDropKey
+          : topDropKey
+        : baseDropKey || topDropKey || undefined;
+    const mergedPurchasedAt =
+      base.purchasedAt && top.purchasedAt
+        ? Math.min(base.purchasedAt, top.purchasedAt)
+        : base.purchasedAt ?? top.purchasedAt;
+
+    byId.set(plan.id, {
+      ...base,
+      ...top,
+      ownerUsername,
+      dailyEggRate: 1,
+      collectedEggs: mergedCollected,
+      eggsSold: mergedSold,
+      availableToSell: mergedAvailable,
+      remainingDays: mergedRemaining,
+      status: mergedRemaining === 0 ? 'Completed' : 'Active',
+      lastAccrualAt: mergedLastAccrualAt || undefined,
+      lastMorningDropKey: mergedDropKey,
+      purchasedAt: mergedPurchasedAt,
+    });
   };
 
   for (const p of primary) upsert(p, true);
@@ -1123,11 +1168,14 @@ function reconcileLostHenPurchases(st: FarmState): {
       dailyEggRate: 1,
       collectedEggs: qty,
       availableToSell: qty,
+      eggsSold: 0,
       totalDays: 300,
       remainingDays: 300,
       unitPrice,
       status: 'Active',
       lastAccrualAt: now,
+      lastMorningDropKey: getPktDateKey(getLastMorningDropMs(now)),
+      purchasedAt: now,
     };
 
     nextPlans.unshift(recoveredPlan);
@@ -1847,13 +1895,39 @@ function countMorningDropsBetween(
   return { count, lastDropMs: lastDrop };
 }
 
+function hasPendingMorningEggDrop(st: FarmState, nowMs: number): boolean {
+  if (!Array.isArray(st.plans) || st.plans.length === 0) return false;
+  const lastDropMs = getLastMorningDropMs(nowMs);
+  const targetDropKey = getPktDateKey(lastDropMs);
+  const existingTxIds = new Set((st.transactions ?? []).map((t) => t.id));
+  for (const plan of st.plans) {
+    if (plan.status !== 'Active' || plan.remainingDays <= 0 || plan.quantity <= 0) continue;
+    if (typeof plan.lastAccrualAt !== 'number' || plan.lastAccrualAt <= 0) continue;
+    if (typeof plan.purchasedAt === 'number' && plan.purchasedAt >= lastDropMs) continue;
+    const effectiveDropKey = getEffectivePlanDropKey(plan);
+    if (effectiveDropKey && effectiveDropKey >= targetDropKey) continue;
+    const { count: elapsedMornings } = countMorningDropsBetween(plan.lastAccrualAt, nowMs);
+    if (elapsedMornings < 1) continue;
+    const ownerKey = (plan.ownerUsername || OWNER_ADMIN_ACCOUNT.username).trim().toLowerCase();
+    const txId = `tx-morning-${ownerKey}-${targetDropKey}`;
+    if (!plan.lastMorningDropKey && existingTxIds.has(txId)) continue;
+    return true;
+  }
+  return false;
+}
+
 function runAutoDailyEggAccrual(
   prev: FarmState,
   nowMs: number
 ): FarmState {
   if (prev.plans.length === 0) {
-    return prev.lastEggAccrualAt ? prev : { ...prev, lastEggAccrualAt: nowMs };
+    return prev;
   }
+
+  const targetLastDropMs = getLastMorningDropMs(nowMs);
+  const targetDropKey = getPktDateKey(targetLastDropMs);
+  const existingTxIds = new Set((prev.transactions ?? []).map((t) => t.id));
+  const existingNotifIds = new Set((prev.notifications ?? []).map((n) => n.id));
 
   let anyChanged = false;
   let totalAddedAll = 0;
@@ -1865,9 +1939,28 @@ function runAutoDailyEggAccrual(
   const updatedPlans = prev.plans.map((plan) => {
     if (plan.status !== 'Active' || plan.remainingDays <= 0 || plan.quantity <= 0) return plan;
 
-    if (typeof plan.lastAccrualAt !== 'number') {
+    if (typeof plan.lastAccrualAt !== 'number' || plan.lastAccrualAt <= 0) {
       anyChanged = true;
-      return { ...plan, lastAccrualAt: nowMs };
+      return {
+        ...plan,
+        lastAccrualAt: nowMs,
+        lastMorningDropKey: plan.lastMorningDropKey || targetDropKey,
+        eggsSold: getEffectivePlanEggsSold(plan),
+      };
+    }
+
+    const effectiveDropKey = getEffectivePlanDropKey(plan);
+    if (effectiveDropKey && effectiveDropKey >= targetDropKey) {
+      return plan;
+    }
+
+    if (typeof plan.purchasedAt === 'number' && plan.purchasedAt >= targetLastDropMs) {
+      anyChanged = true;
+      return {
+        ...plan,
+        lastMorningDropKey: targetDropKey,
+        eggsSold: getEffectivePlanEggsSold(plan),
+      };
     }
 
     const { count: elapsedMornings, lastDropMs } = countMorningDropsBetween(
@@ -1876,15 +1969,30 @@ function runAutoDailyEggAccrual(
     );
     if (elapsedMornings < 1) return plan;
 
+    const ownerUsername = plan.ownerUsername || OWNER_ADMIN_ACCOUNT.username;
+    const ownerKey = ownerUsername.trim().toLowerCase();
+    const dropKey = getPktDateKey(lastDropMs);
+    const txIdForDrop = `tx-morning-${ownerKey}-${dropKey}`;
+
+    // Legacy safety lock: if this owner's morning harvest TX already exists for this exact PKT date
+    // and the plan didn't yet carry lastMorningDropKey, stamp it without adding duplicate eggs.
+    if (!plan.lastMorningDropKey && existingTxIds.has(txIdForDrop)) {
+      anyChanged = true;
+      return {
+        ...plan,
+        lastAccrualAt: Math.max(plan.lastAccrualAt, lastDropMs),
+        lastMorningDropKey: dropKey,
+        eggsSold: getEffectivePlanEggsSold(plan),
+      };
+    }
+
     const daysToCredit = Math.min(plan.remainingDays, elapsedMornings);
     if (daysToCredit <= 0) return plan;
 
-    // Strictly 1 fresh egg per active hen per morning
+    // Strictly 1 fresh egg per active hen per morning (06:00 AM PKT)
     const earned = daysToCredit * plan.quantity;
     const nextRemaining = Math.max(0, plan.remainingDays - daysToCredit);
     const breed: HenBreed = plan.breed === 'desi' ? 'desi' : 'farmi';
-    const ownerUsername = plan.ownerUsername || OWNER_ADMIN_ACCOUNT.username;
-    const ownerKey = ownerUsername.trim().toLowerCase();
     const bucket = perOwner.get(ownerKey) ?? {
       username: ownerUsername,
       farmi: 0,
@@ -1900,14 +2008,18 @@ function runAutoDailyEggAccrual(
 
     totalAddedAll += earned;
     anyChanged = true;
+    const currentSold = getEffectivePlanEggsSold(plan);
+    const nextCollected = plan.collectedEggs + earned;
     return {
       ...plan,
       dailyEggRate: 1,
-      collectedEggs: plan.collectedEggs + earned,
-      availableToSell: plan.availableToSell + earned,
+      collectedEggs: nextCollected,
+      eggsSold: currentSold,
+      availableToSell: Math.max(0, nextCollected - currentSold),
       remainingDays: nextRemaining,
       status: nextRemaining === 0 ? ('Completed' as const) : ('Active' as const),
       lastAccrualAt: lastDropMs,
+      lastMorningDropKey: dropKey,
     };
   });
 
@@ -1918,8 +2030,6 @@ function runAutoDailyEggAccrual(
   }
 
   const ts = formatNowTimestamp();
-  const existingTxIds = new Set((prev.transactions ?? []).map((t) => t.id));
-  const existingNotifIds = new Set((prev.notifications ?? []).map((n) => n.id));
   const newTxs: FarmTransaction[] = [];
   const newNotifs: FarmNotification[] = [];
   const nextUsers = Array.isArray(prev.adminUsers)
@@ -2057,8 +2167,11 @@ export function FarmProvider({ children }: { children: React.ReactNode }) {
       }
     >
   >(new Map());
+  const stateRef = useRef<FarmState>(state);
   const accountsRef = useRef<LocalAccount[]>(accounts);
   const sessionUsernameRef = useRef<string | null>(sessionUsername);
+  const morningAccrualInFlightRef = useRef(false);
+  stateRef.current = state;
   accountsRef.current = accounts;
   sessionUsernameRef.current = sessionUsername;
   const channelRef = useRef<BroadcastChannel | null>(null);
@@ -2412,7 +2525,12 @@ export function FarmProvider({ children }: { children: React.ReactNode }) {
           if ((p.breed ?? 'farmi') !== breed) return p;
           const take = Math.min(p.availableToSell, toDeduct);
           toDeduct -= take;
-          return { ...p, availableToSell: p.availableToSell - take };
+          const nextSold = getEffectivePlanEggsSold(p) + take;
+          return {
+            ...p,
+            eggsSold: nextSold,
+            availableToSell: Math.max(0, (p.collectedEggs ?? 0) - nextSold),
+          };
         });
 
         let nextReferrals = cleanRemote.referrals;
@@ -2529,6 +2647,32 @@ export function FarmProvider({ children }: { children: React.ReactNode }) {
     },
     []
   );
+
+  // Atomically credit scheduled 06:00 AM PKT morning eggs strictly once per PKT day in Firestore
+  const persistMorningEggsToCloud = useCallback(async (nowMs: number) => {
+    if (!stateCloudReadyRef.current || morningAccrualInFlightRef.current) return;
+    morningAccrualInFlightRef.current = true;
+    const stateDocRef = doc(db, 'app_state', 'global');
+    try {
+      await runTransaction(db, async (tx) => {
+        const snap = await tx.get(stateDocRef);
+        if (!snap.exists()) return;
+        const rawPayload = (snap.data() as { payload?: FarmState })?.payload;
+        if (!rawPayload || !Array.isArray(rawPayload.plans)) return;
+        const cleanRemote = sanitizeFarmState(rawPayload);
+        const accrued = runAutoDailyEggAccrual(cleanRemote, nowMs);
+        if (accrued === cleanRemote) return;
+        const nextPayload = stripUndefinedDeep(accrued);
+        const { coopSecondsRemaining: _skip, ...fpObj } = nextPayload;
+        lastCloudStateFingerprintRef.current = JSON.stringify(fpObj);
+        tx.set(stateDocRef, { payload: nextPayload, updatedAt: Date.now() }, { merge: true });
+      });
+    } catch (error) {
+      logFirestoreSyncError(error, OperationType.WRITE, 'app_state/global');
+    } finally {
+      morningAccrualInFlightRef.current = false;
+    }
+  }, []);
 
   const persistDepositDecisionToCloud = useCallback(
     async (
@@ -3244,8 +3388,11 @@ export function FarmProvider({ children }: { children: React.ReactNode }) {
             };
             const withBonus = reconcileDepositAndReferralBonusEggs(baseNext).state;
             const withRecovered = reconcileLostHenPurchases(withBonus).state;
-            return runAutoDailyEggAccrual(withRecovered, Date.now());
+            return withRecovered;
           });
+          if (hasPendingMorningEggDrop(cleanNext, Date.now())) {
+            void persistMorningEggsToCloud(Date.now());
+          }
         }
       } else {
         setState((prev) => {
@@ -3265,7 +3412,7 @@ export function FarmProvider({ children }: { children: React.ReactNode }) {
       logFirestoreSyncError(error, OperationType.GET, 'app_state/global');
       return { users: 0, error: msg };
     }
-  }, [persistNewSignupToCloud]);
+  }, [persistMorningEggsToCloud, persistNewSignupToCloud]);
 
   // Retry syncing queued signups automatically whenever the browser comes back online
   useEffect(() => {
@@ -3345,8 +3492,11 @@ export function FarmProvider({ children }: { children: React.ReactNode }) {
             cleanNext.profile
           ).changed ||
           reconcileDepositAndReferralBonusEggs(cleanNext).changed ||
-          reconcileLostHenPurchases(cleanNext).changed ||
-          runAutoDailyEggAccrual(cleanNext, Date.now()) !== cleanNext;
+          reconcileLostHenPurchases(cleanNext).changed;
+
+        if (hasPendingMorningEggDrop(cleanNext, Date.now()) && sessionUsernameRef.current) {
+          void persistMorningEggsToCloud(Date.now());
+        }
 
         if (
           !hadDummyData &&
@@ -3471,7 +3621,7 @@ export function FarmProvider({ children }: { children: React.ReactNode }) {
           };
           const withBonus = reconcileDepositAndReferralBonusEggs(nextSnapshotState).state;
           const withRecovered = reconcileLostHenPurchases(withBonus).state;
-          return runAutoDailyEggAccrual(withRecovered, Date.now());
+          return withRecovered;
         });
 
         if (isBrandNewAlert && newestAlert) {
@@ -3645,13 +3795,16 @@ export function FarmProvider({ children }: { children: React.ReactNode }) {
       return;
     }
 
+    // Guest / logged-out sessions are strictly read-only and must never write global state to Firestore
+    if (!sessionUsernameRef.current) return;
+
     // Debounced Firestore sync excluding 1s countdown ticks to preserve write quota
     const { coopSecondsRemaining: _skipSec, ...persistable } = state;
     const fp = JSON.stringify(persistable);
     if (fp === lastCloudStateFingerprintRef.current) return;
 
     const timer = window.setTimeout(() => {
-      if (!stateCloudReadyRef.current) {
+      if (!stateCloudReadyRef.current || !sessionUsernameRef.current) {
         pendingDirtyStateRef.current = true;
         return;
       }
@@ -3723,8 +3876,7 @@ export function FarmProvider({ children }: { children: React.ReactNode }) {
               remotePayload?.profile ?? cleanedLocal.profile
             ).users;
             const isNonOwnerSession =
-              Boolean(sessionUsernameRef.current) &&
-              !isOwnerUsername(sessionUsernameRef.current);
+              !sessionUsernameRef.current || !isOwnerUsername(sessionUsernameRef.current);
             const protectedGlobal =
               isNonOwnerSession && remotePayload
                 ? {
@@ -3768,10 +3920,7 @@ export function FarmProvider({ children }: { children: React.ReactNode }) {
               adminUsers: healedUsers,
               adminLiveAlerts: mergedAlerts,
             } as FarmState).state;
-            const reconciledPayload = runAutoDailyEggAccrual(
-              reconcileLostHenPurchases(withBonus).state,
-              Date.now()
-            );
+            const reconciledPayload = reconcileLostHenPurchases(withBonus).state;
             const finalPayload = stripUndefinedDeep(reconciledPayload);
             lastCloudStateFingerprintRef.current = JSON.stringify(finalPayload);
             tx.set(stateDocRef, { payload: finalPayload, updatedAt: Date.now() }, { merge: true });
@@ -3832,8 +3981,7 @@ export function FarmProvider({ children }: { children: React.ReactNode }) {
               remotePayload?.profile ?? cleanedLocal.profile
             ).users;
             const isNonOwnerSession =
-              Boolean(sessionUsernameRef.current) &&
-              !isOwnerUsername(sessionUsernameRef.current);
+              !sessionUsernameRef.current || !isOwnerUsername(sessionUsernameRef.current);
             const protectedGlobal =
               isNonOwnerSession && remotePayload
                 ? {
@@ -3876,10 +4024,7 @@ export function FarmProvider({ children }: { children: React.ReactNode }) {
               adminWithdrawals: mergedAdminWithdrawals,
               adminUsers: healedUsers,
             } as FarmState).state;
-            const reconciledPayload = runAutoDailyEggAccrual(
-              reconcileLostHenPurchases(withBonus).state,
-              Date.now()
-            );
+            const reconciledPayload = reconcileLostHenPurchases(withBonus).state;
             const finalPayload = stripUndefinedDeep(reconciledPayload);
             lastCloudStateFingerprintRef.current = JSON.stringify(finalPayload);
             await setDoc(stateDocRef, { payload: finalPayload, updatedAt: Date.now() }, { merge: true });
@@ -3983,7 +4128,7 @@ export function FarmProvider({ children }: { children: React.ReactNode }) {
     }
   }, [hasCompletedOnboarding]);
 
-  // Keep profile hydrated from active session account after a clean launch wipe
+  // Keep profile hydrated from active session account without triggering a cloud write on login/refresh
   useEffect(() => {
     if (!sessionUsername) return;
     const active = accounts.find(
@@ -3998,6 +4143,7 @@ export function FarmProvider({ children }: { children: React.ReactNode }) {
       ) {
         return prev;
       }
+      isCloudStateIncomingRef.current = true;
       return {
         ...prev,
         profile: {
@@ -4017,39 +4163,35 @@ export function FarmProvider({ children }: { children: React.ReactNode }) {
     });
   }, [accounts, sessionUsername]);
 
-  // Catch up any missed morning eggs automatically on initial load & align countdown to 06:00 AM PKT
+  // Align countdown to 06:00 AM PKT on initial load without ever running egg accrual on stale localStorage
   useEffect(() => {
     const nowMs = Date.now();
     setState((prev) => ({
-      ...runAutoDailyEggAccrual(prev, nowMs),
+      ...prev,
       coopSecondsRemaining: getSecondsUntilNextMorning(nowMs),
     }));
   }, []);
 
-  // Live countdown to 06:00 AM PKT & real-time automatic morning egg laying (1 egg/hen/day)
+  // Live countdown to 06:00 AM PKT & atomic cloud morning egg laying (1 egg/hen/day, strictly once per PKT day)
   useEffect(() => {
     if (!sessionUsername) return;
     const timer = window.setInterval(() => {
       const nowMs = Date.now();
       const nextSec = getSecondsUntilNextMorning(nowMs);
-      setState((prev) => {
-        const hasActiveHens = prev.plans.some((p) => p.status === 'Active' && p.quantity > 0);
-        if (!hasActiveHens) {
-          return prev.coopSecondsRemaining === nextSec
-            ? prev
-            : { ...prev, coopSecondsRemaining: nextSec };
-        }
-        const caughtUp = runAutoDailyEggAccrual(prev, nowMs);
-        if (caughtUp === prev) {
-          return prev.coopSecondsRemaining === nextSec
-            ? prev
-            : { ...prev, coopSecondsRemaining: nextSec };
-        }
-        return { ...caughtUp, coopSecondsRemaining: nextSec };
-      });
+      setState((prev) =>
+        prev.coopSecondsRemaining === nextSec
+          ? prev
+          : { ...prev, coopSecondsRemaining: nextSec }
+      );
+      if (
+        stateCloudReadyRef.current &&
+        hasPendingMorningEggDrop(stateRef.current, nowMs)
+      ) {
+        void persistMorningEggsToCloud(nowMs);
+      }
     }, 1000);
     return () => window.clearInterval(timer);
-  }, [sessionUsername]);
+  }, [persistMorningEggsToCloud, sessionUsername]);
 
   // Auto-dismiss toast
   useEffect(() => {
@@ -4254,6 +4396,7 @@ export function FarmProvider({ children }: { children: React.ReactNode }) {
         (adm) => adm.active && adm.email.trim().toLowerCase() === found!.email.trim().toLowerCase()
       );
 
+      isCloudStateIncomingRef.current = true;
       setState((prev) => ({
         ...prev,
         profile: {
@@ -4275,6 +4418,7 @@ export function FarmProvider({ children }: { children: React.ReactNode }) {
       setAuthPrompt(null);
       setAdminRedirectPending(loggingInAsAdmin);
       setAuthStage('app');
+      void refreshCloudData();
       showToast(
         loggingInAsAdmin
           ? `Welcome back, ${found.displayName}! Opening Admin Panel...`
@@ -4283,7 +4427,7 @@ export function FarmProvider({ children }: { children: React.ReactNode }) {
       );
       return { ok: true, message: 'Signed in successfully.' };
     },
-    [showToast, state.adminAccounts, state.adminUsers]
+    [refreshCloudData, showToast, state.adminAccounts, state.adminUsers]
   );
 
   const restoreMissingAccountLogin = useCallback(
@@ -4848,11 +4992,14 @@ export function FarmProvider({ children }: { children: React.ReactNode }) {
         dailyEggRate: 1,
         collectedEggs: cleanQty,
         availableToSell: cleanQty,
+        eggsSold: 0,
         totalDays: durationDays,
         remainingDays: durationDays,
         unitPrice,
         status: 'Active',
         lastAccrualAt: now,
+        lastMorningDropKey: getPktDateKey(getLastMorningDropMs(now)),
+        purchasedAt: now,
       };
 
       const tx: FarmTransaction = {
@@ -4986,11 +5133,14 @@ export function FarmProvider({ children }: { children: React.ReactNode }) {
           dailyEggRate: 1,
           collectedEggs: dQty,
           availableToSell: dQty,
+          eggsSold: 0,
           totalDays: durationDays,
           remainingDays: durationDays,
           unitPrice: state.desiHenUnitPrice,
           status: 'Active',
           lastAccrualAt: now,
+          lastMorningDropKey: getPktDateKey(getLastMorningDropMs(now)),
+          purchasedAt: now,
         });
       }
       if (fQty > 0) {
@@ -5006,11 +5156,14 @@ export function FarmProvider({ children }: { children: React.ReactNode }) {
           dailyEggRate: 1,
           collectedEggs: fQty,
           availableToSell: fQty,
+          eggsSold: 0,
           totalDays: durationDays,
           remainingDays: durationDays,
           unitPrice: state.henUnitPrice,
           status: 'Active',
           lastAccrualAt: now,
+          lastMorningDropKey: getPktDateKey(getLastMorningDropMs(now)),
+          purchasedAt: now,
         });
       }
 
@@ -5281,7 +5434,12 @@ export function FarmProvider({ children }: { children: React.ReactNode }) {
           if ((p.breed ?? 'farmi') !== breed) return p;
           const take = Math.min(p.availableToSell, toDeduct);
           toDeduct -= take;
-          return { ...p, availableToSell: p.availableToSell - take };
+          const nextSold = getEffectivePlanEggsSold(p) + take;
+          return {
+            ...p,
+            eggsSold: nextSold,
+            availableToSell: Math.max(0, (p.collectedEggs ?? 0) - nextSold),
+          };
         });
 
         const nextWithdrawalRequests: WithdrawalRequest[] = withdrawalReq
@@ -5498,11 +5656,14 @@ export function FarmProvider({ children }: { children: React.ReactNode }) {
             dailyEggRate: 1,
             collectedEggs: 0,
             availableToSell: 0,
+            eggsSold: 0,
             totalDays: 300,
             remainingDays: 300,
             unitPrice: 0,
             status: 'Active',
             lastAccrualAt: now,
+            lastMorningDropKey: getPktDateKey(getLastMorningDropMs(now)),
+            purchasedAt: now,
           });
         }
         if (safeFarmi) {
@@ -5516,11 +5677,14 @@ export function FarmProvider({ children }: { children: React.ReactNode }) {
             dailyEggRate: 1,
             collectedEggs: 0,
             availableToSell: 0,
+            eggsSold: 0,
             totalDays: 300,
             remainingDays: 300,
             unitPrice: 0,
             status: 'Active',
             lastAccrualAt: now,
+            lastMorningDropKey: getPktDateKey(getLastMorningDropMs(now)),
+            purchasedAt: now,
           });
         }
 

@@ -93,6 +93,9 @@ export interface HenPlan {
   unitPrice: number;
   status: 'Active' | 'Completed';
   lastAccrualAt?: number;
+  eggsSold?: number;
+  lastMorningDropKey?: string;
+  purchasedAt?: number;
 }
 
 export type TransactionType = 'purchase' | 'sale' | 'harvest' | 'referral' | 'withdrawal' | 'deposit';
